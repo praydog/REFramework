@@ -1996,6 +1996,53 @@ const std::vector<NumericParam>& numeric_param_kinds(::sdk::REMethodDefinition* 
 
     return cache.emplace(fn, std::move(kinds)).first->second;
 }
+
+// The value of the primitive or enum of type t at data, encoded as a Lua number is for a parameter of this kind.
+// False, with out as it was, when the parameter doesn't take a number by value or t is something else.
+bool primitive_argument(::sdk::RETypeDefinition* t, const void* data, NumericParam kind, void*& out) {
+    if (kind == NumericParam::OTHER) {
+        return false;
+    }
+
+    if (t->is_enum()) {
+        t = t->get_underlying_type();
+    }
+
+    if (t == nullptr) {
+        return false;
+    }
+
+    int64_t i{};
+    double f{};
+    bool floating = false;
+    bool unsigned64 = false;
+
+    switch (utility::hash(t->get_full_name())) {
+    case "System.Boolean"_fnv: i = *(const uint8_t*)data != 0; break;
+    case "System.SByte"_fnv: i = *(const int8_t*)data; break;
+    case "System.Byte"_fnv: i = *(const uint8_t*)data; break;
+    case "System.Int16"_fnv: i = *(const int16_t*)data; break;
+    case "System.Char"_fnv:
+    case "System.UInt16"_fnv: i = *(const uint16_t*)data; break;
+    case "System.Int32"_fnv: i = *(const int32_t*)data; break;
+    case "System.UInt32"_fnv: i = *(const uint32_t*)data; break;
+    case "System.Int64"_fnv: i = *(const int64_t*)data; break;
+    case "System.UInt64"_fnv: i = *(const int64_t*)data; unsigned64 = true; break;
+    case "System.Single"_fnv: f = *(const float*)data; floating = true; break;
+    case "System.Double"_fnv: f = *(const double*)data; floating = true; break;
+    default:
+        return false;
+    }
+
+    if (kind == NumericParam::FLOATING) {
+        const double d = floating ? f : unsigned64 ? (double)(uint64_t)i : (double)i;
+        out = *(void**)&d;
+    } else {
+        out = (void*)(intptr_t)(floating ? (int64_t)f : i);
+    }
+
+    return true;
+}
 }
 
 std::vector<void*>& build_args(sol::variadic_args va, ::sdk::REMethodDefinition* fn) {
@@ -2083,10 +2130,26 @@ std::vector<void*>& build_args(sol::variadic_args va, ::sdk::REMethodDefinition*
             auto& v = arg.as<glm::quat&>();
             args.push_back((void*)&v);
         } else if (arg.is<::REManagedObject*>()) {
-            args.push_back(arg.as<::REManagedObject*>());
+            const auto obj = arg.as<::REManagedObject*>();
+            const auto obj_type = obj != nullptr ? obj->get_type_definition() : nullptr;
+            void* value = obj;
+
+            // A boxed primitive or enum where the method takes the value itself: the value, not the box's address.
+            if (obj_type != nullptr && obj_type->is_value_type()) {
+                primitive_argument(obj_type, (const uint8_t*)obj + REManagedObject::runtime_size(), numeric_param(args.size()), value);
+            }
+
+            args.push_back(value);
         } else if (arg.is<ValueType>()) {
             auto& b = arg.as<ValueType&>();
-            args.push_back((void*)b.address());
+            void* value = (void*)b.address();
+
+            // The same for a ValueType of a primitive or enum. Anything else, and any out/ref parameter, gets its address.
+            if (b.type != nullptr) {
+                primitive_argument(b.type, b.data.data(), numeric_param(args.size()), value);
+            }
+
+            args.push_back(value);
         } else {
             args.push_back(arg.as<void*>());
         }

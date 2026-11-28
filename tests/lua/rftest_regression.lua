@@ -858,6 +858,88 @@ S:test("integer address to an out System.Single / System.Double parameter", func
     if tested == 0 then H.skip("neither System.Single nor System.Double has TryParse(String, out T) in this game") end
 end)
 
+-- A primitive passed as a ValueType or a boxed value must reach the method as its value. build_args pushed a
+-- ValueType's data address and a boxed object's pointer whatever the parameter took, so a method taking a primitive or
+-- an enum by value got the address's bits: Math.Abs(Int32) of -7 returned 664177984 (the address's low 32 bits), an
+-- Int64 parameter got the whole address, a Double the address read as a Double, a Single 0 (RE2, DMC5, RE9; in DMC5
+-- String.PadLeft faulted on such a width). Each method below returns the value it received; it is called with a Lua
+-- number, a ValueType of the parameter's type and a box (sdk.create_*; for the enum, Enum.ToObject). The values'
+-- lowest 4 bits aren't 0, as a 16-byte aligned address's are, and none is 0 or tiny, so no address passes for one (the
+-- Single an address's bits make is 0). The enum's last method only compares strings: what it received doesn't show,
+-- only that it wasn't OrdinalIgnoreCase. Methods a game lacks are named in the PASS detail.
+do
+    local function arr_enum(m, x)
+        local a = sdk.create_managed_array("System.StringComparison", 2)
+        m:call(a, 1, x)
+        return a:call("Get(System.Int32)", 1)
+    end
+    -- { type, value, box, declaring type, signature, call(method, argument) (default: static, one parameter) }
+    local ROWS = {
+        { "System.Byte", 0x5A, sdk.create_byte, "System.Convert", "ToInt64(System.Byte)" },
+        { "System.Int16", -2, sdk.create_int16, "System.Convert", "ToInt64(System.Int16)" },
+        { "System.Int32", -7, sdk.create_int32, "System.Convert", "ToInt64(System.Int32)" },
+        { "System.Int64", (1 << 40) + 3, sdk.create_int64, "via.math", "clamp(System.Int64, System.Int64, System.Int64)",
+            function(m, x) return m:call(nil, x, math.mininteger, math.maxinteger) end },
+        { "System.Single", 1.5, sdk.create_single, "System.Convert", "ToDouble(System.Single)" },
+        { "System.Double", -2.5, sdk.create_double, "via.math", "clamp(System.Double, System.Double, System.Double)",
+            function(m, x) return m:call(nil, x, -1e300, 1e300) end },
+        { "System.StringComparison", 5, nil, "System.StringComparison[]", "Set(System.Int32, System.StringComparison)", arr_enum },
+        { "System.StringComparison", 5, nil, "System.String", "Equals(System.String, System.StringComparison)",
+            function(m, x) return m:call(sdk.create_managed_string("abc"), "ABC", x) and 5 or "not OrdinalIgnoreCase" end },
+    }
+
+    local function value_type(tn, v)
+        local vt = ValueType.new(sdk.find_type_definition(tn))
+        if tn == "System.Byte" then vt:write_byte(0, v)
+        elseif tn == "System.Int16" then vt:write_short(0, v & 0xFFFF)
+        elseif tn == "System.Int64" then vt:write_qword(0, v)
+        elseif tn == "System.Single" then vt:write_float(0, v)
+        elseif tn == "System.Double" then vt:write_double(0, v)
+        else vt:write_dword(0, v & 0xFFFFFFFF) end
+        return vt
+    end
+
+    local function show(r)
+        if math.type(r) == "integer" then return string.format("%d (0x%x)", r, r) end
+        if math.type(r) == "float" then return string.format("%.17g", r) end
+        return tostring(r)
+    end
+
+    S:frame_test("a primitive passed as a ValueType or a boxed value arrives as its value", function()
+        local wrong, absent, cells = {}, {}, 0
+        for _, c in ipairs(ROWS) do
+            local tn, v, create, owner, sig, call = c[1], c[2], c[3], c[4], c[5], c[6]
+            local t = sdk.find_type_definition(owner)
+            local m = t and t:get_method(sig)
+            if m == nil then
+                absent[#absent + 1] = owner .. "." .. sig
+            else
+                call = call or function(method, x) return method:call(nil, x) end
+                local args = {
+                    { "a Lua number", function() return v end },
+                    { "a ValueType " .. tn, function() return value_type(tn, v) end },
+                    { create and ("a box from sdk.create_*") or "a box from Enum.ToObject", function()
+                        if create then return create(v) end
+                        return sdk.find_type_definition("System.Enum"):get_method("ToObject(System.Type, System.Int32)"):call(nil, sdk.typeof(tn), v)
+                    end },
+                }
+                for _, a in ipairs(args) do
+                    local ok, r = pcall(function() return call(m, a[2]()) end)
+                    if not ok then
+                        wrong[#wrong + 1] = string.format("%s.%s <- %s %s: raised %s", owner, sig, a[1], tostring(v), tostring(r):sub(1, 160))
+                    elseif r ~= v then
+                        wrong[#wrong + 1] = string.format("%s.%s <- %s %s: got %s, expected %s", owner, sig, a[1], tostring(v), show(r), tostring(v))
+                    end
+                    cells = cells + 1
+                end
+            end
+        end
+        if cells == 0 then H.skip("none of the methods is in this game: " .. table.concat(absent, ", ")) end
+        H.truthy(#wrong == 0, table.concat(wrong, "; "))
+        return string.format("%d calls%s", cells, #absent > 0 and ("; not in this game: " .. table.concat(absent, ", ")) or "")
+    end)
+end
+
 -------------------------------------------------------------------------------------------------------------------
 -- Math type operators and indexing.
 -------------------------------------------------------------------------------------------------------------------
