@@ -16,6 +16,14 @@ public enum class PreHookResult : int32_t {
     Skip = 1,
 };
 
+// How a parameter takes a number passed by value, and what kind of number an argument was encoded as. An enum
+// counts as its underlying type.
+enum class NumericKind : System::Byte {
+    None = 0,     // not a number by value: an object, a struct, a string, an out/ref/pointer parameter
+    Integral = 1, // Boolean, Char and the integer types
+    Floating = 2, // Single and Double
+};
+
 /// <summary>
 /// Represents a method in the RE Engine's IL2CPP metadata.
 /// Equivalent to System.RuntimeMethodHandle in .NET.
@@ -65,9 +73,9 @@ public:
 
 private:
     ::reframework::InvokeRet Invoke_Internal(System::Object^ obj, array<System::Object^>^ args);
-    // How each parameter takes a number passed by value: 0 = it doesn't (an object, a struct, out/ref), 1 = as an
-    // integer, 2 = as a floating point number. Worked out once per method.
-    array<System::Byte>^ GetNumericParameterKinds();
+    // How each parameter takes a number passed by value (NumericKind::None for an object, a struct or out/ref).
+    // Worked out once per method.
+    array<NumericKind>^ GetNumericParameterKinds();
 
 public:
 
@@ -340,6 +348,6 @@ private:
     System::Threading::ReaderWriterLockSlim^ m_lock{gcnew System::Threading::ReaderWriterLockSlim()};
     TypeDefinition^ m_returnType{nullptr};
     TypeDefinition^ m_declaringType{nullptr};
-    array<System::Byte>^ m_numericParameterKinds; // null until first asked for (a managed array can't take {nullptr})
+    array<NumericKind>^ m_numericParameterKinds; // null until first asked for (a managed array can't take {nullptr})
 };
 }
