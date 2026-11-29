@@ -276,6 +276,10 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
                 t = underlyingType;
             }
 
+            // Set by the number branches below: 1 = an integer was encoded, 2 = a floating point number (as double bits).
+            uint8_t number_kind = 0;
+            bool unsigned64 = false;
+
             if (REFrameworkNET::IObject::typeid->IsAssignableFrom(t)) {
                 auto iobj = static_cast<REFrameworkNET::IObject^>(args[i]);
                 args2[i] = iobj->Ptr();
@@ -332,24 +336,31 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
             } else if (t == System::Int32::typeid) {
                 int32_t v = System::Convert::ToInt32(arg);
                 args2[i] = (void*)(intptr_t)v;
+                number_kind = 1;
             } else if (t == System::Byte::typeid) {
                 uint8_t v = System::Convert::ToByte(arg);
                 args2[i] = (void*)(uint64_t)v;
+                number_kind = 1;
             } else if (t == System::SByte::typeid) {
                 int8_t v = System::Convert::ToSByte(arg);
                 args2[i] = (void*)(uint64_t)v;
+                number_kind = 1;
             } else if (t == System::Char::typeid) {
                 wchar_t v = System::Convert::ToChar(arg);
                 args2[i] = (void*)(uint64_t)v;
+                number_kind = 1;
             } else if (t == System::Int16::typeid) {
                 int16_t v = System::Convert::ToInt16(arg);
                 args2[i] = (void*)(uint64_t)v;
+                number_kind = 1;
             } else if (t == System::UInt16::typeid) {
                 uint16_t v = System::Convert::ToUInt16(arg);
                 args2[i] = (void*)(uint64_t)v;
+                number_kind = 1;
             } else if (t == System::UInt32::typeid) {
                 uint32_t v = System::Convert::ToUInt32(arg);
                 args2[i] = (void*)(uint64_t)v;
+                number_kind = 1;
             } else if (t == System::Single::typeid) {
                 // this might seem counterintuitive, converting a float to a double
                 // but the invoke wrappers ALWAYS expect a double, so we need to do this
@@ -358,17 +369,46 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
                 auto d = (double)v;
                 auto n = *(int64_t*)&d;
                 args2[i] = (void*)(uint64_t)n;
-            } else if (t == System::UInt64::typeid || t == System::UIntPtr::typeid) {
+                number_kind = 2;
+            } else if (t == System::UIntPtr::typeid) {
+                // Not IConvertible: Convert::ToUInt64 threw, and the argument went in as null.
+                args2[i] = (void*)safe_cast<System::UIntPtr>(arg).ToUInt64();
+            } else if (t == System::IntPtr::typeid) {
+                args2[i] = safe_cast<System::IntPtr>(arg).ToPointer();
+            } else if (t == System::UInt64::typeid) {
                 args2[i] = (void*)System::Convert::ToUInt64(arg);
-            } else if (t == System::Int64::typeid || t == System::IntPtr::typeid) {
+                number_kind = 1;
+                unsigned64 = true;
+            } else if (t == System::Int64::typeid) {
                 args2[i] = (void*)System::Convert::ToInt64(arg);
+                number_kind = 1;
             } else if (t == System::Double::typeid) {
                 double v = System::Convert::ToDouble(arg);
                 auto n = *(int64_t*)&v;
                 args2[i] = (void*)(uint64_t)n;
+                number_kind = 2;
             } else {
                 args2[i] = nullptr;
                 System::Console::WriteLine("Unknown type passed to method invocation @ arg " + i + " (" + t->FullName + ")");
+            }
+
+            // A .NET number of the other kind than the parameter takes (an int for a Single/Double parameter, a float
+            // or double for an integer or enum one) was passed in its own encoding and read as the parameter's: 1 into
+            // a Double arrived as 5E-324. Convert it as the Lua binding does: an integer to that number, a floating
+            // point number truncated. Addresses (IntPtr/UIntPtr) and booleans are left as they are. Decided from what
+            // was encoded above, so an object argument costs nothing here.
+            if (number_kind != 0) {
+                auto kinds = this->GetNumericParameterKinds();
+                const auto param_kind = i < kinds->Length ? kinds[i] : 0;
+
+                if (param_kind == 2 && number_kind == 1) {
+                    const auto bits = (uint64_t)args2[i];
+                    const double d = unsigned64 ? (double)bits : (double)(int64_t)bits;
+                    args2[i] = *(void**)&d;
+                } else if (param_kind == 1 && number_kind == 2) {
+                    const auto bits = (uint64_t)args2[i];
+                    args2[i] = (void*)(intptr_t)(int64_t)*(const double*)&bits;
+                }
             }
         } catch (System::Exception^ e) {
             System::Console::WriteLine("Error converting argument " + i + ": " + e->Message);
