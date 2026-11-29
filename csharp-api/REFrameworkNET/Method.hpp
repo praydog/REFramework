@@ -65,6 +65,9 @@ public:
 
 private:
     ::reframework::InvokeRet Invoke_Internal(System::Object^ obj, array<System::Object^>^ args);
+    // How each parameter takes a number passed by value: 0 = it doesn't (an object, a struct, out/ref), 1 = as an
+    // integer, 2 = as a floating point number. Worked out once per method.
+    array<System::Byte>^ GetNumericParameterKinds();
 
 public:
 
@@ -337,5 +340,6 @@ private:
     System::Threading::ReaderWriterLockSlim^ m_lock{gcnew System::Threading::ReaderWriterLockSlim()};
     TypeDefinition^ m_returnType{nullptr};
     TypeDefinition^ m_declaringType{nullptr};
+    array<System::Byte>^ m_numericParameterKinds; // null until first asked for (a managed array can't take {nullptr})
 };
 }
