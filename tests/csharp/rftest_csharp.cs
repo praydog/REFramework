@@ -1,11 +1,12 @@
 // REFramework.NET (C# API) test suite. Loaded as a source plugin from reframework/plugins/source; writes
 // reframework/data/rftest/results/csharp.json in the same format as the Lua and plugin suites.
 //
-// Uses only the untyped API (TDB lookups, Method.Invoke, MethodHook) and System.* / via.* types common to every RE Engine
-// game, so the same file runs in every supported game.
+// Uses the untyped API (TDB lookups, Method.Invoke, MethodHook) and System.* / via.* types common to every RE Engine
+// game, so the same file runs in every supported game. The one generated typed proxy it calls is looked up by reflection.
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -302,6 +303,7 @@ public class RfTestCsharp {
         });
 
         PrimitiveArgumentTests();
+        NumberArgumentTests();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -741,6 +743,307 @@ public class RfTestCsharp {
                 new Row { Name = "String.Concat(\"ab\", \"cd\") (.NET strings)", Want = "abcd", Call = () =>
                     M("System.String", "Concat(System.String, System.String)").InvokeBoxed(typeof(string), null, new object[] { "ab", "cd" }) },
             });
+        });
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // .NET numbers through the untyped calls: Method.Invoke, Method.InvokeBoxed and IObject.Call("Name(signature)", ...)
+    // (C# dynamic is not used: it finds the method by name only). A parameter that takes a number by value gets the
+    // number converted to its own type, as the Lua binding and a C# cast convert it: an integer or an enum for a Single
+    // or Double parameter keeps its value (a UInt64 as unsigned), a float or double for an integer or enum parameter is
+    // truncated toward 0, an integer of another width is cut to the parameter's width, float and double pass for each
+    // other. Each row calls a method that returns what it received (the first of NUMBER_TARGETS the game has; a game
+    // with none names what it lacks). Its expected value is what the same method returns through the same spelling for
+    // the number already of the parameter's type (the reference call, itself checked against the C# conversion), and a
+    // wrong row shows what arrived: "<spelling>: <method> <- <.NET type> <value>: got <x>, expected <y>".
+    // ---------------------------------------------------------------------------------------------------------------
+    static readonly string[] SPELLINGS = { "Invoke", "InvokeBoxed", "Call" };
+
+    static readonly Dictionary<string, System.Type> HOST_TYPE = new() {
+        ["System.Single"] = typeof(float), ["System.Double"] = typeof(double), ["System.Int32"] = typeof(int),
+        ["System.Int64"] = typeof(long), ["System.Boolean"] = typeof(bool), ["System.Void"] = typeof(void),
+    };
+
+    // A result as the rows compare it: integral as a long, floating as a double, a Boolean or a string as itself.
+    static object Normal(object v) => v switch {
+        null => null,
+        float f => (double)f,
+        double d => d,
+        bool b => b,
+        object o when o.GetType().IsPrimitive => Convert.ToInt64(o),
+        _ => v,
+    };
+
+    // A Single return comes back in InvokeRet as the double the wrapper returns.
+    static object FromRet(InvokeRet r, string ret) => ret switch {
+        "System.Single" => (object)(double)(float)r.Double,
+        "System.Double" => (object)r.Double,
+        "System.Int32" => (object)(long)(int)r.DWord,
+        "System.Int64" => (object)(long)r.QWord,
+        "System.Boolean" => (object)(r.Byte != 0),
+        "System.Void" => null,
+        _ => throw new Exception($"the test has no reader for {ret}"),
+    };
+
+    // One call of type's method sig (on obj, or static when obj is null) through one spelling; the result as Normal.
+    static object Spell(string how, string type, string sig, string ret, ManagedObject obj, object[] args) {
+        var m = obj != null ? M(obj, sig) : M(type, sig);
+        switch (how) {
+            case "Invoke": return FromRet(Call(m, obj, args), ret);
+            case "InvokeBoxed": return Normal(m.InvokeBoxed(HOST_TYPE[ret], obj, args));
+            case "Call": return Normal(obj != null ? (obj as IObject).Call(sig, args) : T(type).Statics.Call(sig, args));
+            default: throw new Exception($"the test has no spelling {how}");
+        }
+    }
+
+    class Target { public string Name; public Func<string, object, object> Call; }
+
+    // Per parameter type, static methods that return what they received, tried in this order: type, signature, return
+    // type and the arguments (the received number goes first; the others are of the parameter's own type).
+    static readonly Dictionary<string, (string Type, string Sig, string Ret, object[] Args)[]> NUMBER_TARGETS = new() {
+        ["System.Single"] = new[] {
+            ("via.math", "clamp(System.Single, System.Single, System.Single)", "System.Single", new object[] { null, -float.MaxValue, float.MaxValue }),
+            ("System.Convert", "ToDouble(System.Single)", "System.Double", new object[] { null }),
+            ("System.Math", "Max(System.Single, System.Single)", "System.Single", new object[] { null, float.MinValue }) },
+        ["System.Double"] = new[] {
+            ("via.math", "clamp(System.Double, System.Double, System.Double)", "System.Double", new object[] { null, -1e300, 1e300 }),
+            ("System.Convert", "ToDouble(System.Double)", "System.Double", new object[] { null }),
+            ("System.Math", "Max(System.Double, System.Double)", "System.Double", new object[] { null, double.MinValue }) },
+        ["System.Int32"] = new[] {
+            ("System.Convert", "ToInt64(System.Int32)", "System.Int64", new object[] { null }),
+            ("via.math", "clamp(System.Int32, System.Int32, System.Int32)", "System.Int32", new object[] { null, int.MinValue, int.MaxValue }),
+            ("System.Math", "Max(System.Int32, System.Int32)", "System.Int32", new object[] { null, int.MinValue }) },
+        ["System.Int64"] = new[] {
+            ("via.math", "clamp(System.Int64, System.Int64, System.Int64)", "System.Int64", new object[] { null, long.MinValue, long.MaxValue }),
+            ("System.Math", "Max(System.Int64, System.Int64)", "System.Int64", new object[] { null, long.MinValue }),
+            ("System.Convert", "ToInt64(System.Int64)", "System.Int64", new object[] { null }) },
+    };
+
+    // The method for a parameter of type tn; null, with what the game lacks in absent, when it has none. The enum
+    // parameter is element 1 of a new StringComparison[2], set through the spelling and read back with Method.Invoke.
+    static Target NumberTarget(string tn, out string absent) {
+        absent = null;
+        var tdb = TDB.Get();
+        if (tn == "System.StringComparison") {
+            if (tdb.FindType("System.StringComparison") == null || tdb.FindType("System.StringComparison[]") == null) {
+                absent = "System.StringComparison[]";
+                return null;
+            }
+            return new Target { Name = "StringComparison[].Set(1, x), Get(1)", Call = (how, x) => {
+                var a = T("System.StringComparison").CreateManagedArray(2) ?? throw new Exception("CreateManagedArray(StringComparison, 2) returned null");
+                Spell(how, null, "Set(System.Int32, System.StringComparison)", "System.Void", a, new object[] { 1, x });
+                return (long)(int)Call(M(a, "Get(System.Int32)"), a, 1).DWord;
+            } };
+        }
+        var lacking = new List<string>();
+        foreach (var (type, sig, ret, args) in NUMBER_TARGETS[tn]) {
+            var td = tdb.FindType(type);
+            if (td == null || td.FindMethod(sig) == null) { lacking.Add($"{type}.{sig}"); continue; }
+            return new Target { Name = $"{Short(type)}.{sig.Replace("System.", "")}", Call = (how, x) => {
+                var a = (object[])args.Clone();
+                a[0] = x;
+                return Spell(how, type, sig, ret, null, a);
+            } };
+        }
+        absent = string.Join(", ", lacking);
+        return null;
+    }
+
+    // v (a .NET number or enum) converted as C# converts it to a parameter of type tn: the .NET value of that type, and
+    // what a method returning it gives (integral as a long, floating as a double).
+    static (object Typed, object Want) AsParameter(object v, string tn) {
+        if (v is Enum) v = Convert.ChangeType(v, Enum.GetUnderlyingType(v.GetType()));
+        if (tn == "System.Single") {
+            var f = v is ulong u ? (float)u : v is float || v is double ? (float)Convert.ToDouble(v) : (float)Convert.ToInt64(v);
+            return (f, (double)f);
+        }
+        if (tn == "System.Double") {
+            var d = v is ulong u ? (double)u : Convert.ToDouble(v);
+            return (d, d);
+        }
+        var l = v is float || v is double ? (long)Convert.ToDouble(v) : v is ulong ul ? unchecked((long)ul) : Convert.ToInt64(v);
+        var i = unchecked((int)l);
+        return tn switch {
+            "System.Int32" => (i, (long)i),
+            "System.Int64" => (l, l),
+            "System.StringComparison" => ((StringComparison)i, (long)i),
+            _ => throw new Exception($"the test has no conversion to {tn}"),
+        };
+    }
+
+    static string Src(object v) => v switch {
+        Enum e => $"{e.GetType().Name}.{e} ({Convert.ToInt64(e)})",
+        float f => $"float {f:R}f",
+        double d => $"double {d:R}",
+        byte or short or int or long or uint or ulong => $"{(v is byte ? "byte" : v is short ? "short" : v is int ? "int" : v is long ? "long" : v is uint ? "uint" : "ulong")} {v}",
+        _ => $"{v.GetType().Name} {v}",
+    };
+
+    // One row per spelling: the .NET number v passed for a parameter of type tn.
+    static void AddNumberRows(List<Row> rows, string tn, object v) {
+        var target = NumberTarget(tn, out var absent);
+        var (typed, want) = AsParameter(v, tn);
+        foreach (var how in SPELLINGS) {
+            rows.Add(new Row { Name = $"{how}: {target?.Name ?? Short(tn)} <- {Src(v)}", Want = want, Call = () => {
+                if (target == null) throw new AbsentException(absent);
+                var reference = target.Call(how, typed);
+                if (!Same(reference, want)) throw new Exception($"the reference call with {Short(tn)} {Show(typed)} returned {Show(reference)}");
+                return target.Call(how, v);
+            } });
+        }
+    }
+
+    // A generated typed proxy (the static method type.name with the delegate's parameter and return types), found in
+    // the loaded generated assemblies. A direct reference would stop the whole file compiling in a game without it.
+    static D Proxy<D>(string type, string name) where D : Delegate {
+        var invoke = typeof(D).GetMethod("Invoke");
+        var ps = Array.ConvertAll(invoke.GetParameters(), p => p.ParameterType);
+        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies()) {
+            System.Type t;
+            try { t = asm.GetType(type, false); } catch { continue; }
+            var mi = t?.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, ps, null);
+            if (mi != null && mi.ReturnType == invoke.ReturnType) return (D)Delegate.CreateDelegate(typeof(D), mi);
+        }
+        throw new AbsentException($"typed proxy {type}.{name}({string.Join(", ", Array.ConvertAll(ps, p => p.Name))})");
+    }
+
+    static IntPtr Ptr(ManagedObject o) => (IntPtr)(long)o.GetAddress();
+
+    static void NumberArgumentTests() {
+        // The failing test. Every integer type and an enum for a Single and a Double parameter, float and double for an
+        // Int32, an Int64 and an enum parameter, each through the three spellings. 0 is the same in both encodings, so
+        // its rows pass on a build that passes the number in its own encoding; every other row fails there.
+        Test("a .NET number is converted to the parameter's type", () => {
+            var rows = new List<Row>();
+            var integers = new object[] { (byte)0, (byte)1, (byte)5, (short)0, (short)1, (short)-1, (short)5, 0, 1, -1, 5,
+                0L, 1L, -1L, 5L, 10000000000L, 0u, 1u, 5u, 0UL, 1UL, 5UL, 10000000000UL, StringComparison.OrdinalIgnoreCase };
+            foreach (var tn in new[] { "System.Single", "System.Double" }) {
+                foreach (var v in integers) AddNumberRows(rows, tn, v);
+            }
+            AddNumberRows(rows, "System.Double", 0x8000000000000801UL);
+            var floats = new object[] { 0f, 1f, -1f, 5f, 2.5f, -2.5f, 0.0, 1.0, -1.0, 5.0, 2.5, -2.5 };
+            foreach (var tn in new[] { "System.Int32", "System.Int64", "System.StringComparison" }) {
+                foreach (var v in floats) AddNumberRows(rows, tn, v);
+            }
+            AddNumberRows(rows, "System.Int64", 1e10f);
+            AddNumberRows(rows, "System.Int64", 1e10);
+            return RunRows(rows);
+        });
+
+        // Control (passes without the fix): an integer for an integer parameter of another width is cut to that width.
+        Test("a .NET integer of another width is cut to the integer parameter's width (control)", () => {
+            var rows = new List<Row>();
+            foreach (var (tn, v) in new (string, object)[] {
+                ("System.Int32", 0x100000005L), ("System.Int32", -7L), ("System.Int32", 0xFFFFFFFFu), ("System.Int32", (byte)255),
+                ("System.Int32", 0xFFFFFFFF00000003UL), ("System.Int64", -1), ("System.Int64", (short)-2), ("System.Int64", 0xFFFFFFFFu),
+                ("System.Int64", (byte)200), ("System.StringComparison", 0x100000005L), ("System.StringComparison", (byte)5) }) {
+                AddNumberRows(rows, tn, v);
+            }
+            return RunRows(rows);
+        });
+
+        // Control (passes without the fix): the invoke wrappers take a double for a Single parameter too.
+        Test("a .NET float passes for a Double parameter and a double for a Single one (control)", () => {
+            var rows = new List<Row>();
+            foreach (var (tn, v) in new (string, object)[] {
+                ("System.Double", 1.5f), ("System.Double", -2.5f), ("System.Double", 0.1f), ("System.Double", 1e10f),
+                ("System.Single", 0.1), ("System.Single", -2.5), ("System.Single", 1e10), ("System.Single", 5.0) }) {
+                AddNumberRows(rows, tn, v);
+            }
+            return RunRows(rows);
+        });
+
+        // Control (passes without the fix): a number of the parameter's own type, through each spelling.
+        Test("a .NET number of the parameter's type arrives as itself through Invoke, InvokeBoxed and Call (control)", () => {
+            var rows = new List<Row>();
+            foreach (var (tn, v) in new (string, object)[] {
+                ("System.Int32", -7), ("System.Int32", 5), ("System.Int32", int.MaxValue), ("System.Int32", int.MinValue),
+                ("System.Int64", -7L), ("System.Int64", 10000000000L), ("System.Single", -2.5f), ("System.Single", 1e10f),
+                ("System.Double", -2.5), ("System.Double", 1e10), ("System.Double", 0.1),
+                ("System.StringComparison", StringComparison.OrdinalIgnoreCase) }) {
+                AddNumberRows(rows, tn, v);
+            }
+            return RunRows(rows);
+        });
+
+        // Control (passes without the fix): a generated typed proxy has float parameters, so the C# compiler converts an
+        // int literal before the call and the proxy passes a float. The delegates below have the proxy's parameter
+        // types, so the literals are converted exactly as in a direct call.
+        Test("a typed proxy called with int literals for float parameters gets the numbers (control)", () => {
+            return RunRows(new List<Row> {
+                new Row { Name = "via.math.clamp(2.5f, 0, 1)", Want = 1.0, Call = () =>
+                    (double)Proxy<Func<float, float, float, float>>("via.math", "clamp")(2.5f, 0, 1) },
+                new Row { Name = "via.math.clamp(5, 0, 10)", Want = 5.0, Call = () =>
+                    (double)Proxy<Func<float, float, float, float>>("via.math", "clamp")(5, 0, 10) },
+                new Row { Name = "via.math.clamp(-3, -1, 1)", Want = -1.0, Call = () =>
+                    (double)Proxy<Func<float, float, float, float>>("via.math", "clamp")(-3, -1, 1) },
+                new Row { Name = "_System.Math.Max(-1f, 1)", Want = 1.0, Call = () =>
+                    (double)Proxy<Func<float, float, float>>("_System.Math", "Max")(-1f, 1) },
+                new Row { Name = "_System.Math.Max(-7, 3)", Want = 3.0, Call = () =>
+                    (double)Proxy<Func<float, float, float>>("_System.Math", "Max")(-7, 3) },
+            });
+        });
+
+        // Control (passes without the fix): an IntPtr is an address. For a System.Object parameter it is the object at
+        // that address, through each spelling, not a number to convert.
+        Test("an IntPtr passed to a System.Object parameter stays an address (control)", () => {
+            var rows = new List<Row>();
+            const string OBJ = "System.Object";
+            foreach (var how in SPELLINGS) {
+                rows.Add(new Row { Name = $"{how}: Object.Equals(IntPtr of box Int32 5, IntPtr of another box Int32 5)", Want = true, Call = () => {
+                    var a = Box("System.Int32", 5);
+                    var b = Box("System.Int32", 5);
+                    var r = Spell(how, OBJ, "Equals(System.Object, System.Object)", "System.Boolean", null, new object[] { Ptr(a), Ptr(b) });
+                    GC.KeepAlive(a); GC.KeepAlive(b);
+                    return r;
+                } });
+                rows.Add(new Row { Name = $"{how}: Object.ReferenceEquals(IntPtr of a box, the same IntPtr)", Want = true, Call = () => {
+                    var a = Box("System.Int32", 5);
+                    var r = Spell(how, OBJ, "ReferenceEquals(System.Object, System.Object)", "System.Boolean", null, new object[] { Ptr(a), Ptr(a) });
+                    GC.KeepAlive(a);
+                    return r;
+                } });
+                rows.Add(new Row { Name = $"{how}: Object.ReferenceEquals(IntPtr of a box, IntPtr of another box)", Want = false, Call = () => {
+                    var a = Box("System.Int32", 5);
+                    var b = Box("System.Int32", 5);
+                    var r = Spell(how, OBJ, "ReferenceEquals(System.Object, System.Object)", "System.Boolean", null, new object[] { Ptr(a), Ptr(b) });
+                    GC.KeepAlive(a); GC.KeepAlive(b);
+                    return r;
+                } });
+            }
+            rows.Add(new Row { Name = "InvokeBoxed: String.Concat(IntPtr of box Int32 -7, IntPtr of box Boolean true)", Want = "-7True", Call = () => {
+                var a = Box("System.Int32", -7);
+                var b = Box("System.Boolean", true);
+                var r = M("System.String", "Concat(System.Object, System.Object)").InvokeBoxed(typeof(string), null, new object[] { Ptr(a), Ptr(b) });
+                GC.KeepAlive(a); GC.KeepAlive(b);
+                return r;
+            } });
+            return RunRows(rows);
+        });
+
+        // Control (passes without the fix): a Boolean for a Boolean parameter, through each spelling. Each Set row starts
+        // from the other value.
+        Test("a .NET Boolean passed to a Boolean parameter arrives as itself (control)", () => {
+            var rows = new List<Row>();
+            foreach (var how in SPELLINGS) {
+                foreach (var value in new[] { true, false }) {
+                    rows.Add(new Row { Name = $"{how}: Boolean[].Set(1, {value}), Get(1)", Want = value, Call = () => {
+                        if (TDB.Get().FindType("System.Boolean[]") == null) throw new AbsentException("System.Boolean[]");
+                        var a = T("System.Boolean").CreateManagedArray(2) ?? throw new Exception("CreateManagedArray(Boolean, 2) returned null");
+                        Call(M(a, "Set(System.Int32, System.Boolean)"), a, 1, !value);
+                        Spell(how, null, "Set(System.Int32, System.Boolean)", "System.Void", a, new object[] { 1, value });
+                        return Call(M(a, "Get(System.Int32)"), a, 1).Byte != 0;
+                    } });
+                }
+                rows.Add(new Row { Name = $"{how}: String.Compare(\"abc\", \"ABC\", true)", Want = 0L, Call = () =>
+                    Spell(how, "System.String", "Compare(System.String, System.String, System.Boolean)", "System.Int32", null, new object[] { "abc", "ABC", true }) });
+                // A culture comparison that doesn't ignore the case: not 0.
+                rows.Add(new Row { Name = $"{how}: String.Compare(\"abc\", \"ABC\", false)", Want = "not 0", Call = () => {
+                    var r = (long)Spell(how, "System.String", "Compare(System.String, System.String, System.Boolean)", "System.Int32", null, new object[] { "abc", "ABC", false });
+                    return r != 0 ? "not 0" : "0";
+                } });
+            }
+            return RunRows(rows);
         });
     }
 }
