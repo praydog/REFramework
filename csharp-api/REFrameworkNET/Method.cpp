@@ -19,6 +19,113 @@
 using namespace System;
 
 namespace REFrameworkNET {
+namespace {
+// How a parameter of type t takes a number passed by value: 0 = it doesn't, 1 = as an integer, 2 = as a floating point
+// number. An enum counts as its underlying type.
+uint8_t numeric_kind(::reframework::API::TypeDefinition* t) {
+    if (t != nullptr && t->is_enum()) {
+        t = t->get_underlying_type();
+    }
+
+    if (t == nullptr) {
+        return 0;
+    }
+
+    switch (hash(t->get_full_name())) {
+    case "System.Single"_fnv:
+    case "System.Double"_fnv:
+        return 2;
+    case "System.Boolean"_fnv:
+    case "System.Char"_fnv:
+    case "System.SByte"_fnv:
+    case "System.Byte"_fnv:
+    case "System.Int16"_fnv:
+    case "System.UInt16"_fnv:
+    case "System.Int32"_fnv:
+    case "System.UInt32"_fnv:
+    case "System.Int64"_fnv:
+    case "System.UInt64"_fnv:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// The value of the primitive or enum of type t at data, encoded for a parameter of this kind as the .NET numbers
+// below are. False, with out as it was, when the parameter doesn't take a number by value or t is something else.
+bool primitive_argument(::reframework::API::TypeDefinition* t, const void* data, uint8_t kind, void*& out) {
+    if (kind == 0) {
+        return false;
+    }
+
+    if (t->is_enum()) {
+        t = t->get_underlying_type();
+    }
+
+    if (t == nullptr) {
+        return false;
+    }
+
+    int64_t i{};
+    double f{};
+    bool floating = false;
+    bool unsigned64 = false;
+
+    switch (hash(t->get_full_name())) {
+    case "System.Boolean"_fnv: i = *(const uint8_t*)data != 0; break;
+    case "System.SByte"_fnv: i = *(const int8_t*)data; break;
+    case "System.Byte"_fnv: i = *(const uint8_t*)data; break;
+    case "System.Int16"_fnv: i = *(const int16_t*)data; break;
+    case "System.Char"_fnv:
+    case "System.UInt16"_fnv: i = *(const uint16_t*)data; break;
+    case "System.Int32"_fnv: i = *(const int32_t*)data; break;
+    case "System.UInt32"_fnv: i = *(const uint32_t*)data; break;
+    case "System.Int64"_fnv: i = *(const int64_t*)data; break;
+    case "System.UInt64"_fnv: i = *(const int64_t*)data; unsigned64 = true; break;
+    case "System.Single"_fnv: f = *(const float*)data; floating = true; break;
+    case "System.Double"_fnv: f = *(const double*)data; floating = true; break;
+    default:
+        return false;
+    }
+
+    if (kind == 2) {
+        const double d = floating ? f : unsigned64 ? (double)(uint64_t)i : (double)i;
+        out = *(void**)&d;
+    } else {
+        out = (void*)(intptr_t)(floating ? (int64_t)f : i);
+    }
+
+    return true;
+}
+}
+
+array<System::Byte>^ Method::GetNumericParameterKinds() {
+    if (m_numericParameterKinds == nullptr) {
+        m_lock->EnterWriteLock();
+
+        try {
+            if (m_numericParameterKinds == nullptr) {
+                const auto params = m_method->get_params();
+                const auto modifiers = m_method->get_param_modifiers();
+                auto kinds = gcnew array<System::Byte>((int)params.size());
+
+                for (size_t i = 0; i < params.size(); ++i) {
+                    // An out/ref/pointer parameter takes an address, whatever it points to.
+                    if (i < modifiers.size() && modifiers[i] == 0) {
+                        kinds[(int)i] = numeric_kind((::reframework::API::TypeDefinition*)params[i].t);
+                    }
+                }
+
+                m_numericParameterKinds = kinds;
+            }
+        } finally {
+            m_lock->ExitWriteLock();
+        }
+    }
+
+    return m_numericParameterKinds;
+}
+
 MethodHook^ Method::AddHook(bool ignore_jmp) {
     return MethodHook::Create(this, ignore_jmp);
 }
@@ -172,6 +279,34 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
             if (REFrameworkNET::IObject::typeid->IsAssignableFrom(t)) {
                 auto iobj = static_cast<REFrameworkNET::IObject^>(args[i]);
                 args2[i] = iobj->Ptr();
+
+                // A ValueType or a boxed object of a primitive or enum, where the method takes the value itself: the
+                // value, not its address. The parameter is asked first (cached per method), so an object passed to an
+                // object parameter, the usual case, goes no further.
+                auto kinds = this->GetNumericParameterKinds();
+
+                if (i < kinds->Length && kinds[i] != 0) {
+                    ::reframework::API::TypeDefinition* value_type = nullptr;
+                    const void* value_data = nullptr;
+
+                    if (auto vt = dynamic_cast<REFrameworkNET::ValueType^>(args[i]); vt != nullptr) {
+                        if (auto vt_type = vt->GetTypeDefinition(); vt_type != nullptr) {
+                            value_type = (::reframework::API::TypeDefinition*)vt_type->Ptr();
+                            value_data = vt->Ptr();
+                        }
+                    } else if (args2[i] != nullptr && iobj->IsManaged()) {
+                        const auto boxed_type = ((::reframework::API::ManagedObject*)args2[i])->get_type_definition();
+
+                        if (boxed_type != nullptr && boxed_type->is_valuetype()) {
+                            value_type = boxed_type;
+                            value_data = (const uint8_t*)args2[i] + 0x10;
+                        }
+                    }
+
+                    if (value_type != nullptr && value_data != nullptr) {
+                        primitive_argument(value_type, value_data, kinds[i], args2[i]);
+                    }
+                }
             } else if (t == REFrameworkNET::TypeDefinition::typeid) {
                 // TypeDefinitions are wrappers for System.RuntimeTypeHandle
                 // However there's basically no functions that actually take a System.RuntimeTypeHandle
