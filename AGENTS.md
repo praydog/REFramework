@@ -36,6 +36,10 @@ This codebase has a maintainer who holds its design in his head. Code that chang
   inside the existing code over a replacement of it. Do not rewrite, rename, move or reorganize code, add
   abstractions or new mechanisms, or clean up "while you are there". If you cannot say why a line had to change
   to resolve the demonstrated failure, put it back.
+- **No magic numbers for kinds or states.** When a value stands for one of a fixed set (a parameter kind, a mode, a
+  result), give the set an `enum class` with named values, as the code already does (`NumericParam` in
+  `src/mods/bindings/Sdk.cpp`, `ParamModifier` in `shared/sdk/RETypeDB.hpp`, `PreHookResult`). Raw `0`/`1`/`2`
+  codes explained in a comment are not acceptable, however small the change.
 - **If the only correct fix changes how a part of the system is designed** (who owns what, lifetimes, threading,
   startup order, a new data structure or mechanism), stop before writing it. Describe the evidence, the smallest
   change you see and the alternatives, and let the maintainer decide.
