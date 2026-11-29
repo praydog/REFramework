@@ -19,22 +19,28 @@
 using namespace System;
 
 namespace REFrameworkNET {
+// What get_param_modifiers reports for a parameter (see include/reframework/API.h).
+enum class ParamModifier : System::Byte {
+    ByValue = 0,
+    Pointer = 1,
+    ByRef = 2,
+};
+
 namespace {
-// How a parameter of type t takes a number passed by value: 0 = it doesn't, 1 = as an integer, 2 = as a floating point
-// number. An enum counts as its underlying type.
-uint8_t numeric_kind(::reframework::API::TypeDefinition* t) {
+// How a parameter of type t takes a number passed by value.
+NumericKind numeric_kind(::reframework::API::TypeDefinition* t) {
     if (t != nullptr && t->is_enum()) {
         t = t->get_underlying_type();
     }
 
     if (t == nullptr) {
-        return 0;
+        return NumericKind::None;
     }
 
     switch (hash(t->get_full_name())) {
     case "System.Single"_fnv:
     case "System.Double"_fnv:
-        return 2;
+        return NumericKind::Floating;
     case "System.Boolean"_fnv:
     case "System.Char"_fnv:
     case "System.SByte"_fnv:
@@ -45,16 +51,16 @@ uint8_t numeric_kind(::reframework::API::TypeDefinition* t) {
     case "System.UInt32"_fnv:
     case "System.Int64"_fnv:
     case "System.UInt64"_fnv:
-        return 1;
+        return NumericKind::Integral;
     default:
-        return 0;
+        return NumericKind::None;
     }
 }
 
 // The value of the primitive or enum of type t at data, encoded for a parameter of this kind as the .NET numbers
 // below are. False, with out as it was, when the parameter doesn't take a number by value or t is something else.
-bool primitive_argument(::reframework::API::TypeDefinition* t, const void* data, uint8_t kind, void*& out) {
-    if (kind == 0) {
+bool primitive_argument(::reframework::API::TypeDefinition* t, const void* data, NumericKind kind, void*& out) {
+    if (kind == NumericKind::None) {
         return false;
     }
 
@@ -88,7 +94,7 @@ bool primitive_argument(::reframework::API::TypeDefinition* t, const void* data,
         return false;
     }
 
-    if (kind == 2) {
+    if (kind == NumericKind::Floating) {
         const double d = floating ? f : unsigned64 ? (double)(uint64_t)i : (double)i;
         out = *(void**)&d;
     } else {
@@ -99,7 +105,7 @@ bool primitive_argument(::reframework::API::TypeDefinition* t, const void* data,
 }
 }
 
-array<System::Byte>^ Method::GetNumericParameterKinds() {
+array<NumericKind>^ Method::GetNumericParameterKinds() {
     if (m_numericParameterKinds == nullptr) {
         m_lock->EnterWriteLock();
 
@@ -107,11 +113,11 @@ array<System::Byte>^ Method::GetNumericParameterKinds() {
             if (m_numericParameterKinds == nullptr) {
                 const auto params = m_method->get_params();
                 const auto modifiers = m_method->get_param_modifiers();
-                auto kinds = gcnew array<System::Byte>((int)params.size());
+                auto kinds = gcnew array<NumericKind>((int)params.size());
 
                 for (size_t i = 0; i < params.size(); ++i) {
                     // An out/ref/pointer parameter takes an address, whatever it points to.
-                    if (i < modifiers.size() && modifiers[i] == 0) {
+                    if (i < modifiers.size() && (ParamModifier)modifiers[i] == ParamModifier::ByValue) {
                         kinds[(int)i] = numeric_kind((::reframework::API::TypeDefinition*)params[i].t);
                     }
                 }
@@ -276,8 +282,8 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
                 t = underlyingType;
             }
 
-            // Set by the number branches below: 1 = an integer was encoded, 2 = a floating point number (as double bits).
-            uint8_t number_kind = 0;
+            // Set by the number branches below: what kind of number was encoded (a floating point one as double bits).
+            NumericKind number_kind = NumericKind::None;
             bool unsigned64 = false;
 
             if (REFrameworkNET::IObject::typeid->IsAssignableFrom(t)) {
@@ -289,7 +295,7 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
                 // object parameter, the usual case, goes no further.
                 auto kinds = this->GetNumericParameterKinds();
 
-                if (i < kinds->Length && kinds[i] != 0) {
+                if (i < kinds->Length && kinds[i] != NumericKind::None) {
                     ::reframework::API::TypeDefinition* value_type = nullptr;
                     const void* value_data = nullptr;
 
@@ -336,31 +342,31 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
             } else if (t == System::Int32::typeid) {
                 int32_t v = System::Convert::ToInt32(arg);
                 args2[i] = (void*)(intptr_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::Byte::typeid) {
                 uint8_t v = System::Convert::ToByte(arg);
                 args2[i] = (void*)(uint64_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::SByte::typeid) {
                 int8_t v = System::Convert::ToSByte(arg);
                 args2[i] = (void*)(uint64_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::Char::typeid) {
                 wchar_t v = System::Convert::ToChar(arg);
                 args2[i] = (void*)(uint64_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::Int16::typeid) {
                 int16_t v = System::Convert::ToInt16(arg);
                 args2[i] = (void*)(uint64_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::UInt16::typeid) {
                 uint16_t v = System::Convert::ToUInt16(arg);
                 args2[i] = (void*)(uint64_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::UInt32::typeid) {
                 uint32_t v = System::Convert::ToUInt32(arg);
                 args2[i] = (void*)(uint64_t)v;
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::Single::typeid) {
                 // this might seem counterintuitive, converting a float to a double
                 // but the invoke wrappers ALWAYS expect a double, so we need to do this
@@ -369,7 +375,7 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
                 auto d = (double)v;
                 auto n = *(int64_t*)&d;
                 args2[i] = (void*)(uint64_t)n;
-                number_kind = 2;
+                number_kind = NumericKind::Floating;
             } else if (t == System::UIntPtr::typeid) {
                 // Not IConvertible: Convert::ToUInt64 threw, and the argument went in as null.
                 args2[i] = (void*)safe_cast<System::UIntPtr>(arg).ToUInt64();
@@ -377,16 +383,16 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
                 args2[i] = safe_cast<System::IntPtr>(arg).ToPointer();
             } else if (t == System::UInt64::typeid) {
                 args2[i] = (void*)System::Convert::ToUInt64(arg);
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
                 unsigned64 = true;
             } else if (t == System::Int64::typeid) {
                 args2[i] = (void*)System::Convert::ToInt64(arg);
-                number_kind = 1;
+                number_kind = NumericKind::Integral;
             } else if (t == System::Double::typeid) {
                 double v = System::Convert::ToDouble(arg);
                 auto n = *(int64_t*)&v;
                 args2[i] = (void*)(uint64_t)n;
-                number_kind = 2;
+                number_kind = NumericKind::Floating;
             } else {
                 args2[i] = nullptr;
                 System::Console::WriteLine("Unknown type passed to method invocation @ arg " + i + " (" + t->FullName + ")");
@@ -397,15 +403,15 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
             // a Double arrived as 5E-324. Convert it as the Lua binding does: an integer to that number, a floating
             // point number truncated. Addresses (IntPtr/UIntPtr) and booleans are left as they are. Decided from what
             // was encoded above, so an object argument costs nothing here.
-            if (number_kind != 0) {
+            if (number_kind != NumericKind::None) {
                 auto kinds = this->GetNumericParameterKinds();
-                const auto param_kind = i < kinds->Length ? kinds[i] : 0;
+                const auto param_kind = i < kinds->Length ? kinds[i] : NumericKind::None;
 
-                if (param_kind == 2 && number_kind == 1) {
+                if (param_kind == NumericKind::Floating && number_kind == NumericKind::Integral) {
                     const auto bits = (uint64_t)args2[i];
                     const double d = unsigned64 ? (double)bits : (double)(int64_t)bits;
                     args2[i] = *(void**)&d;
-                } else if (param_kind == 1 && number_kind == 2) {
+                } else if (param_kind == NumericKind::Integral && number_kind == NumericKind::Floating) {
                     const auto bits = (uint64_t)args2[i];
                     args2[i] = (void*)(intptr_t)(int64_t)*(const double*)&bits;
                 }
