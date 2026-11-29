@@ -256,6 +256,69 @@ void api_init_tests() {
     S.record("Field lookup and offset (via.vec3.y)", y != nullptr && y->get_offset_from_fieldptr() == 4 &&
         y->get_type() != nullptr && y->get_type()->get_full_name() == "System.Single" && !y->is_static(),
         y ? fmt("offset %u", y->get_offset_from_fieldptr()) : "missing");
+
+    // get_param_modifiers (API 1.16): one byte per parameter, 0 = by value, 2 = by reference (out/ref), the count through
+    // out_len; a buffer shorter than the parameter count gets REFRAMEWORK_ERROR_OUT_TOO_SMALL and nothing written past
+    // out_size. The out parameter is TryParse's (Int32's, else the first of these types that has it).
+    {
+        const char* name = "Method get_param_modifiers: by value, out parameter, count, too-small buffer";
+        const auto sdk = g_param->sdk;
+        const auto max_m = math_t->find_method("Max(System.Int32, System.Int32)");
+        const auto get_type_m = tdb->find_method("System.Object", "GetType");
+        API::Method* try_parse{};
+        std::string try_parse_name{};
+
+        for (const char* tn : {"System.Int32", "System.Int64", "System.Double", "System.Single", "System.UInt32"}) {
+            const auto t = tdb->find_type(tn);
+            const auto sig = std::string{"TryParse(System.String, "} + tn + ")";
+
+            if (try_parse = t != nullptr ? t->find_method(sig) : nullptr; try_parse != nullptr) {
+                try_parse_name = std::string{tn} + "." + sig;
+                break;
+            }
+        }
+
+        if (try_parse == nullptr || max_m == nullptr || get_type_m == nullptr) {
+            S.set(name, "SKIP", fmt("not in this game:%s%s%s", try_parse == nullptr ? " TryParse(System.String, out T) of Int32/Int64/Double/Single/UInt32" : "",
+                max_m == nullptr ? " System.Math.Max(Int32, Int32)" : "", get_type_m == nullptr ? " System.Object.GetType()" : ""));
+        } else {
+            std::string wrong{};
+            const auto show = [](const unsigned char* b, unsigned int n) {
+                std::string s{};
+                for (unsigned int i = 0; i < n; ++i) s += fmt("%s%u", i > 0 ? " " : "", b[i]);
+                return s;
+            };
+            // Calls the C function with out_size bytes of room in a buffer of 0xCC and checks the result, the count and
+            // the bytes; the byte after the count (after out_size for the error) must stay 0xCC.
+            const auto check = [&](const char* what, API::Method* m, unsigned int out_size, REFrameworkResult want_r,
+                                   unsigned int want_len, std::vector<unsigned char> want) {
+                unsigned char buf[8];
+                memset(buf, 0xCC, sizeof(buf));
+                unsigned int len = 0xDEAD;
+                const auto r = sdk->method->get_param_modifiers(*m, buf, out_size, &len);
+                const auto written = want_r == REFRAMEWORK_ERROR_NONE ? want_len : out_size;
+                bool ok = r == want_r && (want_r != REFRAMEWORK_ERROR_NONE || len == want_len) && buf[written] == 0xCC;
+                for (size_t i = 0; i < want.size(); ++i) ok = ok && buf[i] == want[i];
+                if (!ok) {
+                    wrong += fmt("%s%s: result %d, out_len %u, bytes [%s], expected result %d%s [%s] and byte %u untouched (0xcc, is 0x%02x)",
+                        wrong.empty() ? "" : "; ", what, r, len, show(buf, out_size > 4 ? 4 : out_size).c_str(), want_r,
+                        want_r == REFRAMEWORK_ERROR_NONE ? fmt(", out_len %u", want_len).c_str() : "", show(want.data(), (unsigned int)want.size()).c_str(),
+                        written, buf[written]);
+                }
+            };
+            check("System.Math.Max(Int32, Int32)", max_m, 4, REFRAMEWORK_ERROR_NONE, 2, {0, 0});
+            check(try_parse_name.c_str(), try_parse, 4, REFRAMEWORK_ERROR_NONE, 2, {0, 2});
+            check("System.Object.GetType()", get_type_m, 4, REFRAMEWORK_ERROR_NONE, 0, {});
+            check((try_parse_name + " with out_size 1").c_str(), try_parse, 1, REFRAMEWORK_ERROR_OUT_TOO_SMALL, 0, {});
+            // The C++ wrapper the C# API uses.
+            const auto wrapped = try_parse->get_param_modifiers();
+            if (wrapped != std::vector<uint8_t>{0, 2}) {
+                wrong += fmt("%sAPI::Method::get_param_modifiers() of %s: [%s], expected [0 2]", wrong.empty() ? "" : "; ", try_parse_name.c_str(),
+                    show(wrapped.data(), (unsigned int)wrapped.size()).c_str());
+            }
+            S.record(name, wrong.empty(), wrong.empty() ? fmt("Max(Int32, Int32) [0 0], %s [0 2], GetType() 0 parameters, out_size 1 refused", try_parse_name.c_str()) : wrong);
+        }
+    }
 }
 
 // Runs on the game thread once the game is up (from on_pre_application_entry).

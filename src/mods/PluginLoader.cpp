@@ -378,7 +378,24 @@ REFrameworkTDBMethod g_tdb_method_data {
     [](REFrameworkMethodHandle method) { return REMETHOD(method)->is_static(); },
     [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_flags(); },
     [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_impl_flags(); },
-    [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_invoke_id(); }
+    [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_invoke_id(); },
+    [](REFrameworkMethodHandle method, unsigned char* out, unsigned int out_size, unsigned int* out_len) {
+        const auto modifiers = REMETHOD(method)->get_param_modifiers();
+
+        if (modifiers.size() > out_size) {
+            return REFRAMEWORK_ERROR_OUT_TOO_SMALL;
+        }
+
+        for (size_t i = 0; i < modifiers.size(); ++i) {
+            out[i] = (unsigned char)modifiers[i];
+        }
+
+        if (out_len != nullptr) {
+            *out_len = (unsigned int)modifiers.size();
+        }
+
+        return REFRAMEWORK_ERROR_NONE;
+    }
 };
 
 #define REFIELD(var) ((sdk::REField*)(var))
