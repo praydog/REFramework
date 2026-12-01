@@ -717,6 +717,21 @@ public:
             return params;
         }
 
+        // One per parameter: 0 = by value, 1 = pointer, 2 = by reference (out/ref).
+        std::vector<uint8_t> get_param_modifiers() const {
+            static const auto fn = API::s_instance->sdk()->method->get_param_modifiers;
+
+            std::vector<uint8_t> modifiers(get_num_params());
+            unsigned int count{};
+
+            if (modifiers.empty() || fn(*this, modifiers.data(), (unsigned int)modifiers.size(), &count) != REFRAMEWORK_ERROR_NONE) {
+                return {};
+            }
+
+            modifiers.resize(count);
+            return modifiers;
+        }
+
         uint32_t get_index() const {
             static const auto fn = API::s_instance->sdk()->method->get_index;
             return fn(*this);
