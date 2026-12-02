@@ -75,6 +75,16 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
         std::this_thread::yield();
     }
 
+    // A swap chain for another window (an overlay's, an in-process VR runtime's) does not replace the game's: no reset,
+    // no rehook and no lock, because its creator may hold locks of its own. An OpenXR runtime creates its window inside
+    // xrBeginSession under OpenXR::sync_mtx, which VR::on_device_reset waits for while a resize holds the hook mutex.
+    const auto game_wnd = g_framework->get_window();
+
+    if (game_wnd != nullptr && hwnd != game_wnd) {
+        spdlog::info("create_swapchain: not the game's window ({:x}), passing it through", (uintptr_t)hwnd);
+        return create_swap_chain_fn(factory, device, hwnd, desc, p_fullscreen_desc, p_restrict_to_output, swap_chain);
+    }
+
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     bool hook_was_nullptr = g_d3d12_hook == nullptr;

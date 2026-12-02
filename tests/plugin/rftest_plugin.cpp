@@ -11,7 +11,9 @@
 // The two callback re-entrancy tests run late because, without the fix, they deadlock the game. Before running them
 // the plugin waits for the Lua suites' result files (or a frame budget), writes every result so far, and pre-records
 // those two tests as FAIL, so a hang still leaves a complete results file behind. The two-state test (a plugin's Lua
-// state calling on its own thread while the main state calls) runs after them and is pre-recorded with them.
+// state calling on its own thread while the main state calls) and the three swap chain tests (swap chains the plugin
+// creates for a window of its own and for the game's window; the second and third deadlock the game without the fix)
+// run after them, in that order, and are pre-recorded with them.
 //
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
@@ -21,6 +23,7 @@
 // reframework/plugins.
 
 #include <windows.h>
+#include <dxgi1_2.h>
 
 #include <atomic>
 #include <cstdio>
@@ -1210,9 +1213,387 @@ void two_states_step() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: swap chains created for windows that are not the game's
+// ----------------------------------------------------------------------------------------------------------------
+// REFramework hooks IDXGIFactory2::CreateSwapChainForHwnd (D3D12Hook::create_swapchain) in the vtable all DXGI
+// factories share, so the hook sees every swap chain created in the process. Overlays and in-process VR runtimes
+// create swap chains for windows of their own (the Meta XR Simulator: its preview window, inside xrBeginSession).
+// Such a swap chain does not replace the game's: it must not reset REFramework, and the hook must not make its creator
+// wait for REFramework's locks. A swap chain for the game's own window still resets REFramework.
+//
+// The tests create 64x64 swap chains on the game's renderer (the D3D12 command queue or the D3D11 device from the
+// renderer data), on threads of their own, and release them again; "another window" is a hidden window of the
+// plugin's own. Before each creation they check that the factory's CreateSwapChainForHwnd is REFramework's hook, so a
+// game where the hook is not in place fails instead of passing without reaching it.
+//
+// FOREIGN_SWAPCHAIN counts the on_device_reset calls from the creation until FS_PRESENTS_AFTER presents later: none
+// expected, and the presents show that REFramework still presents. It counts the calls from every thread, so a resize
+// by the game within those presents fails it too.
+//
+// The two lock-cycle tests make the deadlock seen with the simulator deterministic: an OpenXR call creates the
+// runtime's window while it holds OpenXR::sync_mtx, while a ResizeBuffers holding the hook's lock waits for sync_mtx
+// in VR::on_device_reset. g_cycle_lock stands in for sync_mtx: while a test runs, the plugin's on_device_reset
+// callback signals that it was entered, then takes g_cycle_lock. Thread A takes g_cycle_lock and starts thread B, which
+// creates a swap chain. Once B is inside the callback (or has finished), A creates its own swap chain for another
+// window, then releases the lock.
+// - SWAPCHAIN_LOCK_CYCLE: B's swap chain is for another window too. If B's creation takes the hook's lock and resets
+//   REFramework, B waits for the lock A holds while A waits for the hook's lock B holds, and so does the render
+//   thread: the game hangs.
+// - SWAPCHAIN_RESET_CYCLE: B's swap chain is for the game's window, so B takes the hook's lock and resets REFramework,
+//   the part the resize plays in the simulator deadlock. B's description has one buffer, which DXGI rejects for a flip
+//   model (DXGI_ERROR_INVALID_CALL), so no second swap chain is made for the game's window. If A's creation waits for
+//   the hook's lock, A and B wait for each other and the game hangs. If B's creation does not reset REFramework, A
+//   goes on because B finished, and the test fails. REFramework hooks D3D12 again after B's reset and must go on
+//   presenting (FS_PRESENTS_AFTER presents).
+// All three are pre-recorded as FAIL and run last.
+const char* const FOREIGN_SWAPCHAIN = "creating a swap chain for another window does not reset the device";
+const char* const SWAPCHAIN_LOCK_CYCLE = "creating a swap chain for another window under a lock on_device_reset takes does not deadlock";
+const char* const SWAPCHAIN_RESET_CYCLE = "creating a swap chain for another window under a lock that a reset for the game's window waits for does not deadlock";
+constexpr int FS_PRESENTS_AFTER = 60;     // presents after the creation before the reset count is read
+constexpr int FS_BUDGET_FRAMES = 1800;    // presents for the creating threads to finish
+constexpr DWORD CYCLE_WAIT_MS = 5000;     // thread A's waits for thread B
+constexpr size_t CREATE_SWAPCHAIN_FOR_HWND_SLOT = 15; // the IDXGIFactory2 vtable slot REFramework hooks
+const wchar_t* const FS_WINDOW_CLASS = L"rftest_foreign_swapchain";
+
+// The swap chain description a test creates with: a valid one, or one with a single buffer, which DXGI rejects for a
+// flip model.
+enum class SwapchainDesc { Valid, RejectedByDxgi };
+
+std::atomic<int> g_device_resets{0};
+thread_local int t_device_resets{0}; // on_device_reset calls on the calling thread
+std::atomic<bool> g_reset_cb_registered{false}; // on_device_reset(on_device_reset_counted) succeeded in initialize
+
+std::mutex g_cycle_lock;
+std::atomic<bool> g_cycle_armed{false};
+std::atomic<int> g_cycle_entries{0};
+HANDLE g_cycle_entered{}; // manual-reset event: the callback was entered while the cycle test was armed
+
+void on_device_reset_counted() {
+    ++g_device_resets;
+    ++t_device_resets;
+
+    if (g_cycle_armed) {
+        ++g_cycle_entries;
+        g_param->functions->log_info("[rftest] plugin: on_device_reset during the lock-cycle test (thread %lu): taking the test's lock",
+            GetCurrentThreadId());
+        SetEvent(g_cycle_entered);
+        std::scoped_lock _{g_cycle_lock};
+    }
+}
+
+// Whether CreateSwapChainForHwnd in the factory's vtable is REFramework's hook: it lies in REFramework's module, the
+// one the plugin functions come from.
+bool factory_hooked(IDXGIFactory2* factory) {
+    constexpr auto flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    HMODULE hook_module{};
+    HMODULE framework_module{};
+    return GetModuleHandleExW(flags, (LPCWSTR)(*(void***)factory)[CREATE_SWAPCHAIN_FOR_HWND_SLOT], &hook_module) &&
+        GetModuleHandleExW(flags, (LPCWSTR)g_param->functions->log_info, &framework_module) && hook_module == framework_module;
+}
+
+// Creates a swap chain for wnd on the calling thread, then releases it. Returns the result of CreateSwapChainForHwnd,
+// or of the step before it that failed (named in step).
+HRESULT create_swapchain_for(HWND wnd, SwapchainDesc kind, const char*& step) {
+    const auto rd = g_param->renderer_data;
+    const auto device = (IUnknown*)(rd->renderer_type == REFRAMEWORK_RENDERER_D3D12 ? rd->command_queue : rd->device);
+
+    if (device == nullptr) {
+        step = "renderer data: no command queue / device";
+        return E_POINTER;
+    }
+
+    IDXGIFactory2* factory{};
+    auto hr = CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void**)&factory);
+
+    if (FAILED(hr)) {
+        step = "CreateDXGIFactory1";
+        return hr;
+    }
+
+    if (!factory_hooked(factory)) {
+        step = "the factory's CreateSwapChainForHwnd is not REFramework's hook";
+        factory->Release();
+        return E_FAIL;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = 64;
+    desc.Height = 64;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = kind == SwapchainDesc::Valid ? 2 : 1; // a flip model needs at least 2
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    IDXGISwapChain1* swapchain{};
+    step = "CreateSwapChainForHwnd";
+    hr = factory->CreateSwapChainForHwnd(device, wnd, &desc, nullptr, nullptr, &swapchain);
+
+    if (swapchain != nullptr) {
+        swapchain->Release();
+    }
+
+    factory->Release();
+    return hr;
+}
+
+// Creates a swap chain for a new hidden window on the calling thread, then releases both. Returns as
+// create_swapchain_for does, or the result of CreateWindowExW.
+HRESULT create_foreign_swapchain(const char*& step) {
+    static std::once_flag registered;
+    std::call_once(registered, [] {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = FS_WINDOW_CLASS;
+        RegisterClassExW(&wc);
+    });
+
+    const auto wnd = CreateWindowExW(0, FS_WINDOW_CLASS, L"rftest foreign swap chain", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+    if (wnd == nullptr) {
+        step = "CreateWindowExW";
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    const auto hr = create_swapchain_for(wnd, SwapchainDesc::Valid, step);
+    DestroyWindow(wnd);
+    return hr;
+}
+
+struct ForeignSwapchainTest {
+    int resets_before{0};
+    int done_frame{-1}; // the stage frame at which the creating thread was seen finished
+    const char* step{};
+    HRESULT hr{E_PENDING};
+};
+ForeignSwapchainTest g_fs{};
+std::atomic<bool> g_fs_done{false};
+
+void fs_start() {
+    g_fs.resets_before = g_device_resets;
+    CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        g_fs.hr = create_foreign_swapchain(g_fs.step);
+        g_fs_done = true;
+        return 0;
+    }, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool fs_step(int stage_frame) {
+    if (!g_fs_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(FOREIGN_SWAPCHAIN, false, fmt("the creating thread did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (g_fs.done_frame < 0) {
+        g_fs.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - g_fs.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    const auto resets = g_device_resets - g_fs.resets_before;
+    g_regression.record(FOREIGN_SWAPCHAIN, g_reset_cb_registered && g_fs.hr == S_OK && resets == 0,
+        fmt("%s 0x%08lX; on_device_reset called %d times; %d presents after it%s", g_fs.step, (unsigned long)g_fs.hr, resets, presents,
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    return true;
+}
+
+// Why thread A went on to create its swap chain.
+enum class CycleWake { NotWaited, CallbackEntered, BFinished, TimedOut };
+
+const char* to_string(CycleWake w) {
+    switch (w) {
+    case CycleWake::CallbackEntered: return "on_device_reset was entered";
+    case CycleWake::BFinished: return "thread B finished";
+    case CycleWake::TimedOut: return "it timed out waiting for thread B";
+    default: return "thread B could not be started";
+    }
+}
+
+struct SwapchainCycleTest {
+    const char* step_a{};
+    const char* step_b{};
+    HRESULT hr_a{E_PENDING};
+    HRESULT hr_b{E_PENDING};
+    CycleWake woke{CycleWake::NotWaited};
+    bool b_finished{false};
+};
+SwapchainCycleTest g_cycle{};
+std::atomic<bool> g_cycle_done{false};
+
+DWORD WINAPI cycle_thread_b(LPVOID) {
+    g_cycle.hr_b = create_foreign_swapchain(g_cycle.step_b);
+    return 0;
+}
+
+DWORD WINAPI cycle_thread_a(LPVOID) {
+    auto& t = g_cycle;
+    std::unique_lock lock{g_cycle_lock};
+    const auto b = CreateThread(nullptr, 0, cycle_thread_b, nullptr, 0, nullptr);
+
+    if (b != nullptr) {
+        const HANDLE events[] = {g_cycle_entered, b};
+        const auto r = WaitForMultipleObjects(2, events, FALSE, CYCLE_WAIT_MS);
+        t.woke = r == WAIT_OBJECT_0 ? CycleWake::CallbackEntered : r == WAIT_OBJECT_0 + 1 ? CycleWake::BFinished : CycleWake::TimedOut;
+        g_param->functions->log_info("[rftest] plugin: lock-cycle test: thread A (%lu) goes on because %s and creates its swap chain",
+            GetCurrentThreadId(), to_string(t.woke));
+    }
+
+    t.hr_a = create_foreign_swapchain(t.step_a);
+    lock.unlock();
+
+    if (b != nullptr) {
+        t.b_finished = WaitForSingleObject(b, CYCLE_WAIT_MS) == WAIT_OBJECT_0;
+        CloseHandle(b);
+    }
+
+    g_cycle_armed = false;
+    g_cycle_done = true;
+    return 0;
+}
+
+void cycle_start() {
+    g_cycle_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_cycle_armed = true;
+    CreateThread(nullptr, 0, cycle_thread_a, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool cycle_step(int stage_frame) {
+    if (!g_cycle_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(SWAPCHAIN_LOCK_CYCLE, false, fmt("the threads did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    const auto& t = g_cycle;
+    g_regression.record(SWAPCHAIN_LOCK_CYCLE, g_reset_cb_registered && t.hr_a == S_OK && t.hr_b == S_OK && t.b_finished &&
+        (t.woke == CycleWake::CallbackEntered || t.woke == CycleWake::BFinished),
+        fmt("thread B: %s 0x%08lX, %s; thread A went on because %s: %s 0x%08lX; on_device_reset entered %d times during the test%s",
+            t.step_b ? t.step_b : "(none)", (unsigned long)t.hr_b, t.b_finished ? "finished" : "did not finish", to_string(t.woke),
+            t.step_a ? t.step_a : "(none)", (unsigned long)t.hr_a, g_cycle_entries.load(),
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_cycle_entered);
+    return true;
+}
+
+struct SwapchainResetCycleTest {
+    HWND game_wnd{};      // OutputWindow of the renderer data's swap chain
+    const char* step_a{};
+    const char* step_b{};
+    HRESULT hr_a{E_PENDING};
+    HRESULT hr_b{E_PENDING};
+    int b_resets{0};      // on_device_reset calls on thread B
+    int entries_before{0};
+    CycleWake woke{CycleWake::NotWaited};
+    bool b_finished{false};
+    int done_frame{-1};   // the stage frame at which both threads were seen finished
+};
+SwapchainResetCycleTest g_reset_cycle{};
+std::atomic<bool> g_reset_cycle_done{false};
+
+DWORD WINAPI reset_cycle_thread_b(LPVOID) {
+    auto& t = g_reset_cycle;
+
+    if (t.game_wnd == nullptr) {
+        t.step_b = "the game's window from the renderer data's swap chain";
+        t.hr_b = E_POINTER;
+        return 0;
+    }
+
+    t.hr_b = create_swapchain_for(t.game_wnd, SwapchainDesc::RejectedByDxgi, t.step_b);
+    t.b_resets = t_device_resets;
+    return 0;
+}
+
+DWORD WINAPI reset_cycle_thread_a(LPVOID) {
+    auto& t = g_reset_cycle;
+    std::unique_lock lock{g_cycle_lock};
+    const auto b = CreateThread(nullptr, 0, reset_cycle_thread_b, nullptr, 0, nullptr);
+
+    if (b != nullptr) {
+        const HANDLE events[] = {g_cycle_entered, b};
+        const auto r = WaitForMultipleObjects(2, events, FALSE, CYCLE_WAIT_MS);
+        t.woke = r == WAIT_OBJECT_0 ? CycleWake::CallbackEntered : r == WAIT_OBJECT_0 + 1 ? CycleWake::BFinished : CycleWake::TimedOut;
+        g_param->functions->log_info("[rftest] plugin: reset-cycle test: thread A (%lu) goes on because %s and creates its swap chain",
+            GetCurrentThreadId(), to_string(t.woke));
+    }
+
+    t.hr_a = create_foreign_swapchain(t.step_a);
+    lock.unlock();
+
+    if (b != nullptr) {
+        t.b_finished = WaitForSingleObject(b, CYCLE_WAIT_MS) == WAIT_OBJECT_0;
+        CloseHandle(b);
+    }
+
+    g_cycle_armed = false;
+    g_reset_cycle_done = true;
+    return 0;
+}
+
+// Called from on_present: reads the game's window there, where the renderer data is current.
+void reset_cycle_start() {
+    auto& t = g_reset_cycle;
+    const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+    DXGI_SWAP_CHAIN_DESC desc{};
+
+    if (swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&desc))) {
+        t.game_wnd = desc.OutputWindow;
+    }
+
+    t.entries_before = g_cycle_entries;
+    g_cycle_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_cycle_armed = true;
+    CreateThread(nullptr, 0, reset_cycle_thread_a, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool reset_cycle_step(int stage_frame) {
+    auto& t = g_reset_cycle;
+
+    if (!g_reset_cycle_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(SWAPCHAIN_RESET_CYCLE, false, fmt("the threads did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (t.done_frame < 0) {
+        t.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - t.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    g_regression.record(SWAPCHAIN_RESET_CYCLE, g_reset_cb_registered && t.hr_b == DXGI_ERROR_INVALID_CALL && t.b_resets == 1 &&
+        t.b_finished && t.woke == CycleWake::CallbackEntered && t.hr_a == S_OK,
+        fmt("thread B (the game's window %p): %s 0x%08lX, on_device_reset called %d times on it, %s; thread A went on because %s: "
+            "%s 0x%08lX; on_device_reset entered %d times during the test; %d presents after it%s",
+            (void*)t.game_wnd, t.step_b ? t.step_b : "(none)", (unsigned long)t.hr_b, t.b_resets, t.b_finished ? "finished" : "did not finish",
+            to_string(t.woke), t.step_a ? t.step_a : "(none)", (unsigned long)t.hr_a, g_cycle_entries.load() - t.entries_before, presents,
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_cycle_entered);
+    return true;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // Callbacks and the test schedule
 // ----------------------------------------------------------------------------------------------------------------
-enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, Done };
+enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, ForeignSwapchain, SwapchainCycle, SwapchainResetCycle, Done };
 std::atomic<Stage> g_stage{Stage::WaitGame};
 std::atomic<int> g_stage_frame{0};
 std::atomic<bool> g_runtime_requested{false};
@@ -1406,6 +1787,9 @@ void on_present() {
             g_regression.set(REENTRANT_LUA_CREATED, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(REENTRANT_PRESENT, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(TWO_STATES, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(FOREIGN_SWAPCHAIN, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(SWAPCHAIN_LOCK_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.write();
 
             // Registering on_lua_state_created after the state exists calls the callback immediately; it then
@@ -1453,6 +1837,35 @@ void on_present() {
     case Stage::TwoStates:
         if (g_ts_done) {
             g_regression.write();
+            fs_start();
+            g_stage = Stage::ForeignSwapchain;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::ForeignSwapchain:
+        if (fs_step(g_stage_frame)) {
+            // Written before the lock-cycle test, which hangs the game without the fix.
+            g_regression.write();
+            cycle_start();
+            g_stage = Stage::SwapchainCycle;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::SwapchainCycle:
+        if (cycle_step(g_stage_frame)) {
+            // Written before the reset-cycle test, which hangs the game without the fix.
+            g_regression.write();
+            reset_cycle_start();
+            g_stage = Stage::SwapchainResetCycle;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::SwapchainResetCycle:
+        if (reset_cycle_step(g_stage_frame)) {
+            g_regression.write();
             g_stage = Stage::Done;
         }
         break;
@@ -1487,5 +1900,6 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
         f->on_pre_application_entry("UpdateBehavior", on_pre_update) && f->on_post_application_entry("UpdateBehavior", on_post_update) &&
         f->on_imgui_frame(on_imgui_frame));
     g_api.record("on_pre_application_entry rejects an empty name", !f->on_pre_application_entry("", on_pre_update));
+    g_reset_cb_registered = f->on_device_reset(on_device_reset_counted);
     return true;
 }
