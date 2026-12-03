@@ -11,9 +11,10 @@
 // The two callback re-entrancy tests run late because, without the fix, they deadlock the game. Before running them
 // the plugin waits for the Lua suites' result files (or a frame budget), writes every result so far, and pre-records
 // those two tests as FAIL, so a hang still leaves a complete results file behind. The two-state test (a plugin's Lua
-// state calling on its own thread while the main state calls) and the three swap chain tests (swap chains the plugin
+// state calling on its own thread while the main state calls), the three swap chain tests (swap chains the plugin
 // creates for a window of its own and for the game's window; the second and third deadlock the game without the fix)
-// run after them, in that order, and are pre-recorded with them.
+// and the two tests of Presents for a window of the plugin's own (the second deadlocks the game without the fix) run
+// after them, in that order, and are pre-recorded with them.
 //
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
@@ -1245,7 +1246,7 @@ void two_states_step() {
 //   the hook's lock, A and B wait for each other and the game hangs. If B's creation does not reset REFramework, A
 //   goes on because B finished, and the test fails. REFramework hooks D3D12 again after B's reset and must go on
 //   presenting (FS_PRESENTS_AFTER presents).
-// All three are pre-recorded as FAIL and run last.
+// All three are pre-recorded as FAIL and run late, before the Present tests below.
 const char* const FOREIGN_SWAPCHAIN = "creating a swap chain for another window does not reset the device";
 const char* const SWAPCHAIN_LOCK_CYCLE = "creating a swap chain for another window under a lock on_device_reset takes does not deadlock";
 const char* const SWAPCHAIN_RESET_CYCLE = "creating a swap chain for another window under a lock that a reset for the game's window waits for does not deadlock";
@@ -1254,6 +1255,7 @@ constexpr int FS_BUDGET_FRAMES = 1800;    // presents for the creating threads t
 constexpr DWORD CYCLE_WAIT_MS = 5000;     // thread A's waits for thread B
 constexpr size_t CREATE_SWAPCHAIN_FOR_HWND_SLOT = 15; // the IDXGIFactory2 vtable slot REFramework hooks
 const wchar_t* const FS_WINDOW_CLASS = L"rftest_foreign_swapchain";
+const wchar_t* const FS_WINDOW_TITLE = L"rftest foreign swap chain";
 
 // The swap chain description a test creates with: a valid one, or one with a single buffer, which DXGI rejects for a
 // flip model.
@@ -1268,6 +1270,11 @@ std::atomic<bool> g_cycle_armed{false};
 std::atomic<int> g_cycle_entries{0};
 HANDLE g_cycle_entered{}; // manual-reset event: the callback was entered while the cycle test was armed
 
+// The phase-1 tests (below): the thread whose reset runs the test's step, and the step.
+std::atomic<DWORD> g_phase1_thread{0};
+std::atomic<void (*)()> g_phase1_step{nullptr};
+void phase1_on_reset();
+
 void on_device_reset_counted() {
     ++g_device_resets;
     ++t_device_resets;
@@ -1279,21 +1286,29 @@ void on_device_reset_counted() {
         SetEvent(g_cycle_entered);
         std::scoped_lock _{g_cycle_lock};
     }
+
+    if (g_phase1_step != nullptr && g_phase1_thread == GetCurrentThreadId()) {
+        phase1_on_reset();
+    }
+}
+
+// The module an address lies in, or nullptr when it lies in none (heap memory, for one).
+HMODULE module_of(const void* address) {
+    HMODULE module{};
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)address,
+        &module) ? module : nullptr;
 }
 
 // Whether CreateSwapChainForHwnd in the factory's vtable is REFramework's hook: it lies in REFramework's module, the
 // one the plugin functions come from.
 bool factory_hooked(IDXGIFactory2* factory) {
-    constexpr auto flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    HMODULE hook_module{};
-    HMODULE framework_module{};
-    return GetModuleHandleExW(flags, (LPCWSTR)(*(void***)factory)[CREATE_SWAPCHAIN_FOR_HWND_SLOT], &hook_module) &&
-        GetModuleHandleExW(flags, (LPCWSTR)g_param->functions->log_info, &framework_module) && hook_module == framework_module;
+    const auto hook_module = module_of((*(void***)factory)[CREATE_SWAPCHAIN_FOR_HWND_SLOT]);
+    return hook_module != nullptr && hook_module == module_of((const void*)g_param->functions->log_info);
 }
 
-// Creates a swap chain for wnd on the calling thread, then releases it. Returns the result of CreateSwapChainForHwnd,
-// or of the step before it that failed (named in step).
-HRESULT create_swapchain_for(HWND wnd, SwapchainDesc kind, const char*& step) {
+// Creates a swap chain for wnd on the calling thread, then releases it, or hands it to *keep if keep is given.
+// Returns the result of CreateSwapChainForHwnd, or of the step before it that failed (named in step).
+HRESULT create_swapchain_for(HWND wnd, SwapchainDesc kind, const char*& step, IDXGISwapChain1** keep = nullptr) {
     const auto rd = g_param->renderer_data;
     const auto device = (IUnknown*)(rd->renderer_type == REFRAMEWORK_RENDERER_D3D12 ? rd->command_queue : rd->device);
 
@@ -1330,16 +1345,19 @@ HRESULT create_swapchain_for(HWND wnd, SwapchainDesc kind, const char*& step) {
     hr = factory->CreateSwapChainForHwnd(device, wnd, &desc, nullptr, nullptr, &swapchain);
 
     if (swapchain != nullptr) {
-        swapchain->Release();
+        if (keep != nullptr) {
+            *keep = swapchain;
+        } else {
+            swapchain->Release();
+        }
     }
 
     factory->Release();
     return hr;
 }
 
-// Creates a swap chain for a new hidden window on the calling thread, then releases both. Returns as
-// create_swapchain_for does, or the result of CreateWindowExW.
-HRESULT create_foreign_swapchain(const char*& step) {
+// A new hidden window of the plugin's own, created on (and owned by) the calling thread, or nullptr.
+HWND create_test_window(const wchar_t* title) {
     static std::once_flag registered;
     std::call_once(registered, [] {
         WNDCLASSEXW wc{sizeof(wc)};
@@ -1349,8 +1367,14 @@ HRESULT create_foreign_swapchain(const char*& step) {
         RegisterClassExW(&wc);
     });
 
-    const auto wnd = CreateWindowExW(0, FS_WINDOW_CLASS, L"rftest foreign swap chain", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
-        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    return CreateWindowExW(0, FS_WINDOW_CLASS, title, WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr,
+        GetModuleHandleW(nullptr), nullptr);
+}
+
+// Creates a swap chain for a new hidden window on the calling thread, then releases both. Returns as
+// create_swapchain_for does, or the result of CreateWindowExW.
+HRESULT create_foreign_swapchain(const char*& step) {
+    const auto wnd = create_test_window(FS_WINDOW_TITLE);
 
     if (wnd == nullptr) {
         step = "CreateWindowExW";
@@ -1591,9 +1615,286 @@ bool reset_cycle_step(int stage_frame) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: Presents of swap chains for windows that are not the game's, in REFramework's phase 1
+// ----------------------------------------------------------------------------------------------------------------
+// D3D12Hook hooks Present in two phases. When it hooks D3D12 it replaces Present in the vtable that every swap chain
+// of the class shares (phase 1), so every swap chain's Present reaches it. The first Present of a window it does not
+// filter makes that swap chain REFramework's: the swap chain gets a hooked copy of the vtable of its own and the shared
+// vtable is restored (phase 2). From then on only that swap chain's Presents reach REFramework. So a swap chain for
+// another window reaches the Present hook only in phase 1: after REFramework hooked D3D12, until the game's next Present.
+//
+// These tests make phase 1 last while thread B holds REFramework's hook lock. B creates a swap chain for the game's
+// window with the description DXGI rejects (as SWAPCHAIN_RESET_CYCLE does), so REFramework takes its hook lock and
+// resets. B's on_device_reset callback creates a second one for the game's window, nested (the lock is recursive):
+// REFramework resets again, removes its hooks and hooks D3D12 again, which is phase 1. The game's next Present waits for
+// the lock B holds, so phase 1 lasts while the callback runs the test's step. When B's first creation goes on,
+// REFramework hooks D3D12 again, takes the game's swap chain back at its next Present and must go on presenting
+// (FS_PRESENTS_AFTER presents). The tests read phase 1 off the game's swap chain (the renderer data's): its vtable is
+// its class's again, in a module image (REFramework's copy is heap memory), and that vtable's Present lies in
+// REFramework's module.
+//
+// WINDOW_FILTER_LATE: REFramework filters windows whose title contains "PimaxXR" (an in-process VR runtime's window).
+// It classifies a window on a thread of its own after the first Present it sees from it, and filters the window until
+// then. B creates such a window long after the game's, Presents its swap chain once, waits WF_CLASSIFY_MS (dispatching
+// messages, as a window's thread normally does) and Presents again. If REFramework takes that swap chain, phase 1 has
+// ended (the shared vtable's Present is no longer REFramework's) and the test fails. Either way the reset after B's step
+// gives REFramework the game's swap chain back; B keeps its window and swap chain until REFramework presents again.
+//
+// WINDOW_FILTER_NO_MESSAGES: the same with another such window, but B does not dispatch messages while it waits: it
+// Presents the swap chain every WF_PRESENT_EVERY_MS instead, as a runtime's render loop presenting a window its thread
+// owns would. Reading the title with GetWindowText sends the window a message and waits for B to dispatch it; if
+// REFramework's classification does that while holding the lock its Present hook takes to look the window up, B and
+// the classification wait for each other and the game hangs. The classification must read the title without a message
+// to the window's thread (InternalGetWindowText).
+//
+// Both are pre-recorded as FAIL and run last, in that order.
+const char* const WINDOW_FILTER_LATE = "a window with a VR runtime's title that REFramework first sees late is filtered: its swap chain does not become REFramework's";
+const char* const WINDOW_FILTER_NO_MESSAGES = "a window with a VR runtime's title whose thread presents it without dispatching messages is filtered without a deadlock";
+constexpr size_t PRESENT_SLOT = 8;          // the IDXGISwapChain vtable slot REFramework hooks
+constexpr DWORD WF_CLASSIFY_MS = 2500;      // between B's two Presents: many runs of the filter's thread (every 100 ms),
+                                            // and longer than the 2 s it filters a window that still waits for one
+constexpr DWORD WF_PRESENT_EVERY_MS = 10;   // WINDOW_FILTER_NO_MESSAGES: B's Presents meanwhile
+constexpr DWORD WF_KEEP_MS = 60000;         // at most this long B keeps its window for REFramework to present again
+
+// What thread B does between its two Presents.
+enum class WfWait { Dispatching, PresentingWithoutDispatching };
+
+// Whether a Present on any swap chain of swapchain's class reaches REFramework's hook (its phase 1): the swap chain's
+// vtable is its class's, in a module image, and that vtable's Present lies in REFramework's module.
+bool present_hooked_for_class(IUnknown* swapchain) {
+    if (swapchain == nullptr) {
+        return false;
+    }
+
+    const auto vtable = *(void***)swapchain;
+    return module_of(vtable) != nullptr && module_of(vtable[PRESENT_SLOT]) == module_of((const void*)g_param->functions->log_info);
+}
+
+// Waits until event (if given) is set or ms have passed, dispatching the calling thread's messages meanwhile. Returns
+// whether the event was set.
+bool wait_dispatching(HANDLE event, DWORD ms) {
+    const auto end = GetTickCount64() + ms;
+
+    for (;;) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+
+        const auto now = GetTickCount64();
+        if (now >= end) {
+            return false;
+        }
+
+        const auto r = MsgWaitForMultipleObjects(event != nullptr ? 1 : 0, event != nullptr ? &event : nullptr, FALSE, (DWORD)(end - now), QS_ALLINPUT);
+        if (event != nullptr && r == WAIT_OBJECT_0) {
+            return true;
+        }
+    }
+}
+
+struct Phase1Run {
+    IUnknown* game_swapchain{}; // the renderer data's swap chain
+    HWND game_wnd{};            // its OutputWindow
+    const char* step_outer{};
+    const char* step_nested{};
+    HRESULT hr_outer{E_PENDING};
+    HRESULT hr_nested{E_PENDING};
+    bool step_ran{false};
+    bool phase1{false};         // REFramework was in phase 1 after the nested creation
+    int b_resets{0};            // on_device_reset calls on thread B
+};
+Phase1Run g_phase1{};
+thread_local bool t_phase1_nested{false};
+
+// Called from on_present: reads the game's swap chain there, where the renderer data is current.
+void phase1_prepare() {
+    g_phase1 = {};
+    const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+    DXGI_SWAP_CHAIN_DESC desc{};
+
+    if (swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&desc))) {
+        g_phase1.game_swapchain = swapchain;
+        g_phase1.game_wnd = desc.OutputWindow;
+    }
+}
+
+// On thread B: creates the swap chain for the game's window whose reset runs step in phase 1.
+void phase1_run(void (*step)()) {
+    auto& p = g_phase1;
+
+    if (p.game_wnd == nullptr) {
+        p.step_outer = "the game's window from the renderer data's swap chain";
+        p.hr_outer = E_POINTER;
+        return;
+    }
+
+    g_phase1_thread = GetCurrentThreadId();
+    g_phase1_step = step;
+    p.hr_outer = create_swapchain_for(p.game_wnd, SwapchainDesc::RejectedByDxgi, p.step_outer);
+    g_phase1_step = nullptr;
+    g_phase1_thread = 0;
+    p.b_resets = t_device_resets;
+}
+
+// B's on_device_reset callback: the reset of B's creation creates the nested swap chain, then runs the step; the
+// nested creation's reset comes back here and does nothing more.
+void phase1_on_reset() {
+    const auto step = g_phase1_step.load();
+
+    if (step == nullptr || t_phase1_nested) {
+        return;
+    }
+
+    auto& p = g_phase1;
+    t_phase1_nested = true;
+    p.hr_nested = create_swapchain_for(p.game_wnd, SwapchainDesc::RejectedByDxgi, p.step_nested);
+    p.phase1 = present_hooked_for_class(p.game_swapchain);
+    p.step_ran = true;
+    step();
+    t_phase1_nested = false;
+}
+
+bool phase1_ok() {
+    const auto& p = g_phase1;
+    return p.hr_outer == DXGI_ERROR_INVALID_CALL && p.hr_nested == DXGI_ERROR_INVALID_CALL && p.b_resets == 2 && p.step_ran && p.phase1;
+}
+
+std::string phase1_detail() {
+    const auto& p = g_phase1;
+    return fmt("thread B (the game's window %p): %s 0x%08lX, nested %s 0x%08lX, on_device_reset called %d times on it, phase 1 in "
+        "its callback: %s", (void*)p.game_wnd, p.step_outer ? p.step_outer : "(none)", (unsigned long)p.hr_outer,
+        p.step_nested ? p.step_nested : "(none)", (unsigned long)p.hr_nested, p.b_resets, !p.step_ran ? "not reached" : p.phase1 ? "yes" : "no");
+}
+
+struct WindowFilterTest {
+    const char* name;             // the test
+    const wchar_t* title;         // B's window's
+    WfWait wait;
+    IDXGISwapChain1* swapchain{};
+    const char* step{};
+    HRESULT hr_create{E_PENDING};
+    HRESULT hr_present1{E_PENDING};
+    HRESULT hr_present2{E_PENDING};
+    bool phase1_after1{false};
+    bool phase1_after2{false};
+    int done_frame{-1};           // the stage frame at which B's creation for the game's window was seen returned
+};
+WindowFilterTest g_wf_late{WINDOW_FILTER_LATE, L"rftest PimaxXR stand-in", WfWait::Dispatching};
+WindowFilterTest g_wf_no_messages{WINDOW_FILTER_NO_MESSAGES, L"rftest PimaxXR stand-in without messages", WfWait::PresentingWithoutDispatching};
+WindowFilterTest* g_wf{};         // the one running
+HANDLE g_wf_release{};            // manual-reset event: REFramework presents again, B may release its window
+std::atomic<bool> g_wf_returned{false};
+std::atomic<bool> g_wf_done{false};
+
+// Thread B's step, in phase 1.
+void wf_step() {
+    auto& t = *g_wf;
+    t.hr_present1 = t.swapchain->Present(0, 0);
+    t.phase1_after1 = present_hooked_for_class(g_phase1.game_swapchain);
+
+    if (t.wait == WfWait::Dispatching) {
+        wait_dispatching(nullptr, WF_CLASSIFY_MS);
+    } else {
+        for (const auto end = GetTickCount64() + WF_CLASSIFY_MS; GetTickCount64() < end;) {
+            t.swapchain->Present(0, 0);
+            Sleep(WF_PRESENT_EVERY_MS);
+        }
+    }
+
+    t.hr_present2 = t.swapchain->Present(0, 0);
+    t.phase1_after2 = present_hooked_for_class(g_phase1.game_swapchain);
+}
+
+DWORD WINAPI wf_thread_b(LPVOID) {
+    auto& t = *g_wf;
+    const auto wnd = create_test_window(t.title);
+
+    if (wnd == nullptr) {
+        t.step = "CreateWindowExW";
+        t.hr_create = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        t.hr_create = create_swapchain_for(wnd, SwapchainDesc::Valid, t.step, &t.swapchain);
+    }
+
+    if (t.swapchain != nullptr) {
+        phase1_run(wf_step);
+    }
+
+    g_wf_returned = true;
+
+    // A build that took the swap chain uses it and the window until REFramework takes the game's swap chain back.
+    wait_dispatching(g_wf_release, WF_KEEP_MS);
+
+    if (t.swapchain != nullptr) {
+        t.swapchain->Release();
+    }
+
+    if (wnd != nullptr) {
+        DestroyWindow(wnd);
+    }
+
+    g_wf_done = true;
+    return 0;
+}
+
+void wf_start(WindowFilterTest& test) {
+    phase1_prepare();
+    g_wf = &test;
+    g_wf_returned = false;
+    g_wf_done = false;
+    g_wf_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CreateThread(nullptr, 0, wf_thread_b, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool wf_present_step(int stage_frame) {
+    auto& t = *g_wf;
+
+    if (!g_wf_returned) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(t.name, false, fmt("thread B did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (t.done_frame < 0) {
+        t.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - t.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    SetEvent(g_wf_release);
+
+    if (!g_wf_done) {
+        if (presents > FS_BUDGET_FRAMES) {
+            g_regression.record(t.name, false, fmt("thread B did not release its window within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    g_regression.record(t.name, g_reset_cb_registered && phase1_ok() && t.hr_create == S_OK && t.phase1_after2,
+        fmt("%s; the window \"%ls\": %s 0x%08lX; Present 0x%08lX, phase 1 after it: %s; Present %lu ms later (%s meanwhile) "
+            "0x%08lX, phase 1 after it: %s; %d presents after it%s",
+            phase1_detail().c_str(), t.title, t.step ? t.step : "(none)", (unsigned long)t.hr_create, (unsigned long)t.hr_present1,
+            t.phase1_after1 ? "yes" : "no", (unsigned long)WF_CLASSIFY_MS,
+            t.wait == WfWait::Dispatching ? "dispatching messages" : "presenting without dispatching messages", (unsigned long)t.hr_present2,
+            t.phase1_after2 ? "yes" : "no (REFramework took its swap chain)", presents,
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_wf_release);
+    return true;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // Callbacks and the test schedule
 // ----------------------------------------------------------------------------------------------------------------
-enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, ForeignSwapchain, SwapchainCycle, SwapchainResetCycle, Done };
+enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, ForeignSwapchain, SwapchainCycle, SwapchainResetCycle,
+    WindowFilterLate, WindowFilterNoMessages, Done };
 std::atomic<Stage> g_stage{Stage::WaitGame};
 std::atomic<int> g_stage_frame{0};
 std::atomic<bool> g_runtime_requested{false};
@@ -1790,6 +2091,8 @@ void on_present() {
             g_regression.set(FOREIGN_SWAPCHAIN, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(SWAPCHAIN_LOCK_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(WINDOW_FILTER_LATE, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(WINDOW_FILTER_NO_MESSAGES, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.write();
 
             // Registering on_lua_state_created after the state exists calls the callback immediately; it then
@@ -1865,6 +2168,28 @@ void on_present() {
 
     case Stage::SwapchainResetCycle:
         if (reset_cycle_step(g_stage_frame)) {
+            // Written before the window filter tests, which leave REFramework presenting another window's swap chain
+            // for a moment without the fix.
+            g_regression.write();
+            wf_start(g_wf_late);
+            g_stage = Stage::WindowFilterLate;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::WindowFilterLate:
+        if (wf_present_step(g_stage_frame)) {
+            // Written before the next window filter test, which hangs the game with a classification that sends the
+            // window a message.
+            g_regression.write();
+            wf_start(g_wf_no_messages);
+            g_stage = Stage::WindowFilterNoMessages;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::WindowFilterNoMessages:
+        if (wf_present_step(g_stage_frame)) {
             g_regression.write();
             g_stage = Stage::Done;
         }

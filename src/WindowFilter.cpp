@@ -1,4 +1,5 @@
 #include <spdlog/spdlog.h>
+#include <utility/String.hpp>
 
 #include "WindowFilter.hpp"
 
@@ -20,18 +21,21 @@ WindowFilter::WindowFilter() {
         while (!s.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::milliseconds{100});
 
+            std::scoped_lock _{m_mutex};
+
             m_last_job_tick = std::chrono::steady_clock::now();
 
             if (m_window_jobs.empty()) {
-                return;
+                continue;
             }
 
-            std::scoped_lock _{m_mutex};
-
             for (const auto hwnd : m_window_jobs) {
-                char window_name[256]{};
-                if (GetWindowTextA(hwnd, window_name, sizeof(window_name)) != 0) {
-                    spdlog::info("[WindowFilter] Encountered new window: {}", window_name);
+                // InternalGetWindowText reads the title without a message to the window's thread. GetWindowText sends
+                // WM_GETTEXT and waits for that thread, which may be presenting the window and waiting for m_mutex in
+                // is_filtered.
+                wchar_t window_name[256]{};
+                if (InternalGetWindowText(hwnd, window_name, (int)std::size(window_name)) != 0) {
+                    spdlog::info("[WindowFilter] Encountered new window: {}", utility::narrow(window_name));
                 }
 
                 if (is_filtered_nocache(hwnd)) {
@@ -78,17 +82,17 @@ bool WindowFilter::is_filtered(HWND hwnd) {
 }
 
 bool WindowFilter::is_filtered_nocache(HWND hwnd) {
-    // get window name
-    char window_name[256]{};
-    GetWindowTextA(hwnd, window_name, sizeof(window_name));
+    // get window name (without a message to the window's thread, see the job thread)
+    wchar_t window_name[256]{};
+    InternalGetWindowText(hwnd, window_name, (int)std::size(window_name));
 
-    const auto sv = std::string_view{window_name};
+    const auto sv = std::wstring_view{window_name};
 
-    if (sv.find("UE4SS") != std::string_view::npos) {
+    if (sv.find(L"UE4SS") != std::wstring_view::npos) {
         return true;
     }
 
-    if (sv.find("PimaxXR") != std::string_view::npos) {
+    if (sv.find(L"PimaxXR") != std::wstring_view::npos) {
         return true;
     }
 
