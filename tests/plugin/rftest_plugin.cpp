@@ -13,8 +13,8 @@
 // those two tests as FAIL, so a hang still leaves a complete results file behind. The two-state test (a plugin's Lua
 // state calling on its own thread while the main state calls), the three swap chain tests (swap chains the plugin
 // creates for a window of its own and for the game's window; the second and third deadlock the game without the fix)
-// and the two tests of Presents for a window of the plugin's own (the second deadlocks the game without the fix) run
-// after them, in that order, and are pre-recorded with them.
+// and the three tests of Presents for a window of the plugin's own (the second and third deadlock the game without the
+// fixes) run after them, in that order, and are pre-recorded with them.
 //
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
@@ -1647,14 +1647,35 @@ bool reset_cycle_step(int stage_frame) {
 // the classification wait for each other and the game hangs. The classification must read the title without a message
 // to the window's thread (InternalGetWindowText).
 //
-// Both are pre-recorded as FAIL and run last, in that order.
+// What the two WINDOW_FILTER tests pin depends on the build. The Present hook passes every window that is not the
+// game's to the original before its lock and before the filter (the fix PRESENT_CYCLE pins), and REFramework knows the
+// game's window long before these tests run. With that check, B's windows never reach the filter: the two tests then
+// only show that REFramework does not take another window's swap chain in phase 1. They pin the filter itself (its
+// thread keeps classifying, and it reads titles without a message to the window's thread) only on builds without
+// that check. The filter still decides for windows presented before the game's window is known, and in D3D11.
+//
+// PRESENT_CYCLE: thread A holds g_cycle_lock and Presents a swap chain for a window of its own while B, in its
+// callback, waits for g_cycle_lock and holds REFramework's hook lock: an in-process OpenXR runtime presenting its
+// preview window while it holds OpenXR::sync_mtx, against a reset that waits for sync_mtx in VR::on_device_reset. If
+// A's Present waits for the hook lock, A and B wait for each other and the game hangs. A Presents
+// PC_PHASE1_PRESENTS times, PC_PRESENT_GAP_MS apart, as a runtime presents every frame: the first Present of a window
+// REFramework has not seen is always filtered, so a fix that only moved the window filter before the lock would pass
+// one Present and hang on the next (the filter has classified the window by then). A Presents the same swap chain once
+// before the test, in phase 2, where REFramework's hook is not on its path. Each Present in phase 1 must return the
+// same result and move the swap chain's present count (GetLastPresentCount) by exactly one, as that one did, so a
+// hook that drops the Present fails.
+//
+// All three are pre-recorded as FAIL and run last, in that order.
 const char* const WINDOW_FILTER_LATE = "a window with a VR runtime's title that REFramework first sees late is filtered: its swap chain does not become REFramework's";
 const char* const WINDOW_FILTER_NO_MESSAGES = "a window with a VR runtime's title whose thread presents it without dispatching messages is filtered without a deadlock";
+const char* const PRESENT_CYCLE = "presenting a swap chain for another window under a lock that a reset for the game's window waits for does not deadlock";
 constexpr size_t PRESENT_SLOT = 8;          // the IDXGISwapChain vtable slot REFramework hooks
 constexpr DWORD WF_CLASSIFY_MS = 2500;      // between B's two Presents: many runs of the filter's thread (every 100 ms),
                                             // and longer than the 2 s it filters a window that still waits for one
 constexpr DWORD WF_PRESENT_EVERY_MS = 10;   // WINDOW_FILTER_NO_MESSAGES: B's Presents meanwhile
 constexpr DWORD WF_KEEP_MS = 60000;         // at most this long B keeps its window for REFramework to present again
+constexpr int PC_PHASE1_PRESENTS = 2;       // PRESENT_CYCLE: A's Presents in phase 1
+constexpr DWORD PC_PRESENT_GAP_MS = 500;    // between them: several runs of the filter's thread (every 100 ms)
 
 // What thread B does between its two Presents.
 enum class WfWait { Dispatching, PresentingWithoutDispatching };
@@ -1890,11 +1911,159 @@ bool wf_present_step(int stage_frame) {
     return true;
 }
 
+// One Present of thread A's swap chain: its result and how far it moved the swap chain's present count.
+struct CountedPresent {
+    HRESULT hr{E_PENDING};
+    UINT counted{0}; // GetLastPresentCount after minus before: 1 if the Present reached DXGI
+};
+
+CountedPresent present_counted(IDXGISwapChain1* swapchain) {
+    CountedPresent p{};
+    UINT before{}, after{};
+    swapchain->GetLastPresentCount(&before);
+    p.hr = swapchain->Present(0, 0);
+    swapchain->GetLastPresentCount(&after);
+    p.counted = after - before;
+    return p;
+}
+
+struct PresentCycleTest {
+    const char* step_a{};
+    HRESULT hr_create{E_PENDING};
+    CountedPresent control{};                  // A's Present before the test, in phase 2
+    CountedPresent cycle[PC_PHASE1_PRESENTS]{}; // A's Presents while B waits in its callback
+    bool phase1_at_present{false};
+    CycleWake woke{CycleWake::NotWaited};
+    bool b_finished{false};
+    int done_frame{-1};            // the stage frame at which both threads were seen finished
+};
+PresentCycleTest g_pc{};
+std::atomic<bool> g_pc_done{false};
+
+// Thread B's step, in phase 1.
+void pc_step() {
+    g_param->functions->log_info("[rftest] plugin: present-cycle test: thread B (%lu) in on_device_reset, phase 1: %d; taking the test's lock",
+        GetCurrentThreadId(), (int)g_phase1.phase1);
+    SetEvent(g_cycle_entered);
+    std::scoped_lock _{g_cycle_lock};
+}
+
+DWORD WINAPI pc_thread_b(LPVOID) {
+    phase1_run(pc_step);
+    return 0;
+}
+
+DWORD WINAPI pc_thread_a(LPVOID) {
+    auto& t = g_pc;
+    IDXGISwapChain1* swapchain{};
+    const auto wnd = create_test_window(FS_WINDOW_TITLE);
+
+    if (wnd == nullptr) {
+        t.step_a = "CreateWindowExW";
+        t.hr_create = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        t.hr_create = create_swapchain_for(wnd, SwapchainDesc::Valid, t.step_a, &swapchain);
+    }
+
+    if (swapchain != nullptr) {
+        t.control = present_counted(swapchain);
+    }
+
+    std::unique_lock lock{g_cycle_lock};
+    const auto b = CreateThread(nullptr, 0, pc_thread_b, nullptr, 0, nullptr);
+
+    if (b != nullptr) {
+        const HANDLE events[] = {g_cycle_entered, b};
+        const auto r = WaitForMultipleObjects(2, events, FALSE, CYCLE_WAIT_MS);
+        t.woke = r == WAIT_OBJECT_0 ? CycleWake::CallbackEntered : r == WAIT_OBJECT_0 + 1 ? CycleWake::BFinished : CycleWake::TimedOut;
+        g_param->functions->log_info("[rftest] plugin: present-cycle test: thread A (%lu) goes on because %s and presents its swap chain",
+            GetCurrentThreadId(), to_string(t.woke));
+    }
+
+    t.phase1_at_present = present_hooked_for_class(g_phase1.game_swapchain);
+
+    if (swapchain != nullptr) {
+        for (auto i = 0; i < PC_PHASE1_PRESENTS; ++i) {
+            if (i > 0) {
+                wait_dispatching(nullptr, PC_PRESENT_GAP_MS);
+            }
+
+            t.cycle[i] = present_counted(swapchain);
+        }
+    }
+
+    lock.unlock();
+
+    if (b != nullptr) {
+        t.b_finished = WaitForSingleObject(b, CYCLE_WAIT_MS) == WAIT_OBJECT_0;
+        CloseHandle(b);
+    }
+
+    if (swapchain != nullptr) {
+        swapchain->Release();
+    }
+
+    if (wnd != nullptr) {
+        DestroyWindow(wnd);
+    }
+
+    g_pc_done = true;
+    return 0;
+}
+
+void pc_start() {
+    phase1_prepare();
+    g_cycle_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CreateThread(nullptr, 0, pc_thread_a, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool pc_present_step(int stage_frame) {
+    auto& t = g_pc;
+
+    if (!g_pc_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(PRESENT_CYCLE, false, fmt("the threads did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (t.done_frame < 0) {
+        t.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - t.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    // Every Present returns what A's Present returned before the test and reaches DXGI exactly once.
+    auto presents_ok = SUCCEEDED(t.control.hr) && t.control.counted == 1;
+    std::string cycle_detail{};
+
+    for (const auto& p : t.cycle) {
+        presents_ok = presents_ok && p.hr == t.control.hr && p.counted == 1;
+        cycle_detail += fmt("%s0x%08lX (counted %u)", cycle_detail.empty() ? "" : ", ", (unsigned long)p.hr, p.counted);
+    }
+
+    g_regression.record(PRESENT_CYCLE, g_reset_cb_registered && phase1_ok() && t.woke == CycleWake::CallbackEntered &&
+        t.phase1_at_present && t.hr_create == S_OK && presents_ok && t.b_finished,
+        fmt("%s, %s; thread A went on because %s; its window's swap chain: %s 0x%08lX; Present before the test 0x%08lX "
+            "(counted %u), then %d in phase 1 (%s), %lu ms apart: %s; %d presents after it%s",
+            phase1_detail().c_str(), t.b_finished ? "finished" : "did not finish", to_string(t.woke), t.step_a ? t.step_a : "(none)",
+            (unsigned long)t.hr_create, (unsigned long)t.control.hr, t.control.counted, PC_PHASE1_PRESENTS,
+            t.phase1_at_present ? "yes" : "no", (unsigned long)PC_PRESENT_GAP_MS, cycle_detail.c_str(),
+            presents, g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_cycle_entered);
+    return true;
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // Callbacks and the test schedule
 // ----------------------------------------------------------------------------------------------------------------
 enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, ForeignSwapchain, SwapchainCycle, SwapchainResetCycle,
-    WindowFilterLate, WindowFilterNoMessages, Done };
+    WindowFilterLate, WindowFilterNoMessages, PresentCycle, Done };
 std::atomic<Stage> g_stage{Stage::WaitGame};
 std::atomic<int> g_stage_frame{0};
 std::atomic<bool> g_runtime_requested{false};
@@ -2093,6 +2262,7 @@ void on_present() {
             g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(WINDOW_FILTER_LATE, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(WINDOW_FILTER_NO_MESSAGES, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(PRESENT_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.write();
 
             // Registering on_lua_state_created after the state exists calls the callback immediately; it then
@@ -2190,6 +2360,16 @@ void on_present() {
 
     case Stage::WindowFilterNoMessages:
         if (wf_present_step(g_stage_frame)) {
+            // Written before the present-cycle test, which hangs the game without the fix.
+            g_regression.write();
+            pc_start();
+            g_stage = Stage::PresentCycle;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::PresentCycle:
+        if (pc_present_step(g_stage_frame)) {
             g_regression.write();
             g_stage = Stage::Done;
         }

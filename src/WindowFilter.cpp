@@ -15,8 +15,8 @@ WindowFilter& WindowFilter::get() {
 }
 
 WindowFilter::WindowFilter() {
-    // We create a job thread because GetWindowTextA can actually deadlock inside
-    // the present thread...
+    // We create a job thread because reading a window's title can actually deadlock inside
+    // the present thread (GetWindowTextA sends the window a message); it uses InternalGetWindowText.
     m_job_thread = std::make_unique<std::jthread>([this](std::stop_token s){
         while (!s.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::milliseconds{100});
