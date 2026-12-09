@@ -99,6 +99,7 @@ namespace sdk {
         std::vector<FrameEvent> events{};
         uint64_t qword_reads{}; // bit i: the context's qword i was read
         bool complete{};        // reached a return or a tail call
+        uintptr_t tail_call{};  // the function the trace ended by jumping to, if it did
     };
 
     constexpr size_t FAKE_CONTEXT_SIZE = 0x200;
@@ -125,7 +126,8 @@ namespace sdk {
         bool arm_exception{};           // fake objects are non-zero, so a pending-exception test finds one
         bool context_in_rcx{};          // the traced code is a function taking the context
         bool slot_in_rdx{};             // the traced code is a scope helper storing the context into its slot
-        int32_t context_dword{-1};      // a context dword set to 1 before the trace (the reference count, for leaves)
+        int32_t context_dword{-1};      // a context dword set before the trace (the reference count, for leaves)...
+        int32_t context_dword_value{1}; // ...to this value
     };
 
     struct TraceAccess {
@@ -249,7 +251,7 @@ namespace sdk {
         }
 
         if (setup.context_dword >= 0) {
-            *(int32_t*)(m.context + setup.context_dword) = 1;
+            *(int32_t*)(m.context + setup.context_dword) = setup.context_dword_value;
         }
 
         // The code window: the memory region holding ip (one protection), at most TRACE_WINDOW on each side.
@@ -311,6 +313,7 @@ namespace sdk {
 
                     if (!is_call) {
                         trace.complete = true;
+                        trace.tail_call = target;
                         break;
                     }
 
@@ -455,9 +458,10 @@ namespace sdk {
     struct FrameVotes {
         std::map<std::tuple<int32_t, uintptr_t, uintptr_t, uintptr_t>, uint32_t> functions{}; // (rc, begin, lfgc, end)
         std::map<std::tuple<int32_t, int32_t, int32_t, uintptr_t>, uint32_t> helpers{};       // (rc, vm, count, leave helper)
-        std::map<int32_t, uint32_t> local_frame_depth{};
+        std::map<int32_t, uint32_t> local_frame_depth{}; // depth candidates that count up and back
         std::map<uintptr_t, uint32_t> unhandled_exception{};
         uint32_t traces{};
+        uint32_t depth_candidates{}; // traces that showed a depth candidate, whether it counted up and back or not
     };
 
     template <typename K>
@@ -471,6 +475,86 @@ namespace sdk {
         }
 
         return best;
+    }
+
+    // The winning key of an emulated vote, when enough traced transitions agree on it: at least MIN_AGREEING_TRACES,
+    // and more than half of the traces (so no tie). Otherwise none.
+    constexpr uint32_t MIN_AGREEING_TRACES = 2;
+
+    template <typename K>
+    std::optional<std::pair<K, uint32_t>> agreed_vote(const std::map<K, uint32_t>& votes, uint32_t traces) {
+        const auto best = top_vote(votes);
+
+        if (!best || best->second < MIN_AGREEING_TRACES || best->second * 2 <= traces) {
+            return std::nullopt;
+        }
+
+        return best;
+    }
+
+    // The local frame depth is a counter the transition raises by one and puts back. Traced again with the field at
+    // DEPTH_PROBE, the transition must store DEPTH_PROBE + 1 into it first, and later DEPTH_PROBE: itself (RE2, RE4), or
+    // in a function it calls with the context (RE9, DRDR and most newer builds call a small leave function doing
+    // --depth and LocalFrameGC at 0, some through a jump thunk). A field the transition only sets (a flag set to 1) or
+    // never puts back is not the depth, whatever the first trace's order suggests.
+    constexpr int32_t DEPTH_PROBE = 5;
+    constexpr uint32_t MAX_TAIL_HOPS = 2; // jump thunks followed from a called function to the code that stores
+
+    // The first dword fn stores into the context field `offset`, called with the context in rcx and the field at
+    // `value`. A function that stores nothing there but tail-jumps on with the context is followed.
+    std::optional<uint32_t> first_store_of_callee(uintptr_t fn, int32_t offset, int32_t value, FakeFrameMemory& m) {
+        FrameTraceSetup setup{};
+        setup.context_in_rcx = true;
+        setup.context_dword = offset;
+        setup.context_dword_value = value;
+
+        for (uint32_t hop = 0; hop <= MAX_TAIL_HOPS; ++hop) {
+            setup.object_fields = trace_frame_code(fn, setup, m).qword_reads;
+            const auto trace = trace_frame_code(fn, setup, m);
+
+            for (const auto& e : trace.events) {
+                if (e.kind == FrameEvent::Kind::ContextWrite && e.field == offset) {
+                    return e.value;
+                }
+            }
+
+            const auto passes_context_on = !trace.events.empty() && trace.events.back().kind == FrameEvent::Kind::ContextCall &&
+                trace.events.back().target == trace.tail_call;
+
+            if (trace.tail_call == 0 || !passes_context_on) {
+                return std::nullopt;
+            }
+
+            fn = trace.tail_call;
+        }
+
+        return std::nullopt;
+    }
+
+    bool counts_up_and_back(uintptr_t ip, FrameTraceSetup setup, int32_t offset, FakeFrameMemory& m) {
+        setup.context_dword = offset;
+        setup.context_dword_value = DEPTH_PROBE;
+        setup.object_fields = trace_frame_code(ip, setup, m).qword_reads;
+        const auto trace = trace_frame_code(ip, setup, m);
+        bool up{};
+
+        for (const auto& e : trace.events) {
+            if (e.kind == FrameEvent::Kind::ContextWrite && e.field == offset) {
+                if (!up) {
+                    if (e.value != DEPTH_PROBE + 1) {
+                        return false;
+                    }
+
+                    up = true;
+                } else if (e.value == DEPTH_PROBE) {
+                    return true;
+                }
+            } else if (up && e.kind == FrameEvent::Kind::ContextCall && first_store_of_callee(e.target, offset, DEPTH_PROBE + 1, m) == (uint32_t)DEPTH_PROBE) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     FrameVotes vote_frame_sites(const std::vector<uintptr_t>& call_sites, uintptr_t get_thread_context, FakeFrameMemory& m) {
@@ -502,8 +586,12 @@ namespace sdk {
                 ++votes.helpers[{frame->reference_count_offset, frame->vm_offset, frame->vm_global_frame_count_offset, frame->leave_helper}];
             }
 
-            if (frame->local_frame_depth_offset >= 0) {
-                ++votes.local_frame_depth[frame->local_frame_depth_offset];
+            if (const auto depth = frame->local_frame_depth_offset; depth >= 0) {
+                ++votes.depth_candidates;
+
+                if (counts_up_and_back(site + ix->Length, setup, depth, m)) {
+                    ++votes.local_frame_depth[depth];
+                }
             }
 
             for (const auto target : exception_only_calls(normal, exceptional)) {
@@ -713,25 +801,49 @@ namespace sdk {
         auto& m = *memory;
 
         // Rungs 1 and 2: the engine's transitions, emulated.
-        FrameVotes votes{};
-        FrameRung rung{FrameRung::StringReference};
-
-        for (const auto r : {FrameRung::StringReference, FrameRung::Anchor}) {
+        constexpr size_t MAX_SITES = 96;
+        const auto sites_of = [&](FrameRung r) {
             auto sites = r == FrameRung::StringReference ? find_call_sites_near_string(L"awake", get_thread_context)
                                                          : find_call_sites(get_thread_context);
 
-            constexpr size_t MAX_SITES = 96;
             if (sites.size() > MAX_SITES) {
                 sites.resize(MAX_SITES);
             }
 
-            votes = vote_frame_sites(sites, get_thread_context, m);
-            rung = r;
-            spdlog::info("[ManagedFrame] {}: {} GetThreadContext call sites, {} transitions traced", to_string(r), sites.size(), votes.traces);
+            return sites;
+        };
 
-            if (!votes.functions.empty() || !votes.helpers.empty()) {
+        FrameVotes votes{};
+        FrameRung rung{FrameRung::StringReference};
+        std::vector<uintptr_t> traced_sites{};
+
+        for (const auto r : {FrameRung::StringReference, FrameRung::Anchor}) {
+            traced_sites = sites_of(r);
+            votes = vote_frame_sites(traced_sites, get_thread_context, m);
+            rung = r;
+            spdlog::info("[ManagedFrame] {}: {} GetThreadContext call sites, {} transitions traced, {} showed a local frame depth", to_string(r),
+                traced_sites.size(), votes.traces, votes.depth_candidates);
+
+            if (agreed_vote(votes.functions, votes.traces) || agreed_vote(votes.helpers, votes.traces)) {
                 break;
             }
+        }
+
+        // Not every transition raises the local frame depth (the string sites of AA Trilogy, SF6, DRDR, ... have one or
+        // two that do), so when rung 1 has no agreed depth, the depth vote also takes rung 2's transitions.
+        if (rung == FrameRung::StringReference && !agreed_vote(votes.local_frame_depth, votes.depth_candidates)) {
+            auto more = sites_of(FrameRung::Anchor);
+            std::erase_if(more, [&](uintptr_t site) { return std::ranges::find(traced_sites, site) != traced_sites.end(); });
+            const auto anchor_votes = vote_frame_sites(more, get_thread_context, m);
+            spdlog::info("[ManagedFrame] local frame depth: {} of {} transitions agree in rung 1; adding {} more of the {}: {} showed a depth",
+                top_vote(votes.local_frame_depth).value_or(std::pair<int32_t, uint32_t>{-1, 0}).second, votes.depth_candidates, more.size(),
+                to_string(FrameRung::Anchor), anchor_votes.depth_candidates);
+
+            for (const auto& [depth, n] : anchor_votes.local_frame_depth) {
+                votes.local_frame_depth[depth] += n;
+            }
+
+            votes.depth_candidates += anchor_votes.depth_candidates;
         }
 
         for (const auto& [k, n] : votes.functions) {
@@ -742,6 +854,10 @@ namespace sdk {
         for (const auto& [k, n] : votes.helpers) {
             const auto& [rc, vm, count, leave] = k;
             spdlog::info("[ManagedFrame]  inlined-begin vote {}: rc +{:x} vm +{:x} count +{:x} leave helper {:x}", n, rc, vm, count, rva(leave));
+        }
+
+        for (const auto& [depth, n] : votes.local_frame_depth) {
+            spdlog::info("[ManagedFrame]  local frame depth vote {} of {}: +{:x} (counts up and back)", n, votes.depth_candidates, depth);
         }
 
         // Rung 3: the signatures, when the transitions could not be traced at all. The leave comes from
@@ -762,7 +878,10 @@ namespace sdk {
             }
         }
 
-        const auto depth = top_vote(votes.local_frame_depth);
+        // The traced votes count only when most transitions agree (the depth: most of those that showed one); the signature
+        // rung has one match per vote.
+        const auto pick = [&](const auto& v) { return rung == FrameRung::Signature ? top_vote(v) : agreed_vote(v, votes.traces); };
+        const auto depth = rung == FrameRung::Signature ? top_vote(votes.local_frame_depth) : agreed_vote(votes.local_frame_depth, votes.depth_candidates);
 
         if (!depth) {
             unavailable("no transition showed the local frame depth");
@@ -771,7 +890,7 @@ namespace sdk {
 
         s_frame.local_frame_depth_offset = depth->first;
 
-        if (const auto functions = top_vote(votes.functions); functions) {
+        if (const auto functions = pick(votes.functions); functions) {
             const auto& [rc, begin, lfgc, end] = functions->first;
             s_frame.mode = FrameMode::Functions;
             s_frame.reference_count_offset = rc;
@@ -797,7 +916,7 @@ namespace sdk {
                 unavailable("LocalFrameGC is the same function as BeginGlobalFrame or EndGlobalFrame");
                 return;
             }
-        } else if (const auto helpers = top_vote(votes.helpers); helpers) {
+        } else if (const auto helpers = pick(votes.helpers); helpers) {
             // The begin is inlined into every transition (DRDR): use the engine's own scope helpers.
             const auto& [rc, vm, count, leave] = helpers->first;
             s_frame.mode = FrameMode::Helpers;
@@ -873,6 +992,14 @@ namespace sdk {
             s_frame.enter_helper = (EnterHelperFn)enter->first;
         } else {
             unavailable("no transition could be traced");
+            return;
+        }
+
+        // REFramework's exception cleanup and ScopedTranslator count the reference count by ReClass's referenceCount:
+        // the scope must count the same field. (The live checks can't tell: the scope writes this field itself.)
+        if (s_frame.reference_count_offset != (int32_t)offsetof(::REThreadContext, referenceCount)) {
+            unavailable(fmt::format("the transitions' reference count +{:x} is not ReClass's referenceCount +{:x}, which the exception cleanup uses",
+                s_frame.reference_count_offset, offsetof(::REThreadContext, referenceCount)));
             return;
         }
 
@@ -1043,6 +1170,14 @@ namespace sdk {
 
         if (rc0 > 0 && count0 == 0) {
             return fail(fmt::format("this thread holds {} frames but the VM counts none", rc0));
+        }
+
+        // The engine raises the local frame depth with the reference count in every transition and puts both back: a
+        // thread inside none has depth 0, a thread inside one at least 1. These are the values the engine left; the pair
+        // below writes both fields itself, so it can't tell a wrong field.
+        if ((rc0 == 0) != (depth0 == 0)) {
+            return fail(fmt::format("reference count {} with local frame depth {} (+{:x}): the depth does not follow the transitions", rc0, depth0,
+                s_frame.local_frame_depth_offset));
         }
 
         s_frame.state = FrameState::Validated;
