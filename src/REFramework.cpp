@@ -899,6 +899,16 @@ void REFramework::run_imgui_frame(bool from_present) {
     
     ImGui_ImplWin32_NewFrame();
 
+    {
+    // The game thread at BeginRendering runs outside the engine's update scopes. Mods, scripts and plugins called below
+    // run inside an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end
+    // instead of destroying objects (and their local pages) at once (#1910).
+    std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+    if (is_init_ok && !from_present) {
+        managed_frame.emplace();
+    }
+
     // from_present is so we don't accidentally
     // run script/game code within the present thread.
     if (is_init_ok && !from_present) {
@@ -914,6 +924,7 @@ void REFramework::run_imgui_frame(bool from_present) {
 
     draw_ui();
     m_last_draw_ui = m_draw_ui;
+    }
 
     ensure_ui_layout_baseline();
     process_ui_layout_save(from_present);
