@@ -2,6 +2,8 @@
 #include "utility/PersistentTreeState.hpp"
 #include "utility/String.hpp"
 
+#include "sdk/REContext.hpp"
+
 #include "ScriptRunner.hpp"
 
 #include "PluginLoader.hpp"
@@ -254,6 +256,11 @@ void APIProxy::on_pre_application_entry(void* entry, const char* name, size_t ha
         return;
     }
 
+    // Application entries run on the game thread outside the engine's update scopes. Plugin (and C#) callbacks run
+    // inside an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end instead of
+    // destroying objects (and their local pages) at once (#1910).
+    sdk::VMContext::ScopedManagedFrame managed_frame{};
+
     for (auto&& cb : *cbs) {
         try {
             cb();
@@ -269,6 +276,9 @@ void APIProxy::on_application_entry(void* entry, const char* name, size_t hash) 
     if (cbs == nullptr) {
         return;
     }
+
+    // As in on_pre_application_entry (#1910).
+    sdk::VMContext::ScopedManagedFrame managed_frame{};
 
     for (auto&& cb : *cbs) {
         try {
@@ -302,6 +312,10 @@ bool APIProxy::on_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return true;
     }
 
+    // Window messages arrive on the thread that runs the game window's procedure, outside the engine's update scopes;
+    // as in on_pre_application_entry (#1910).
+    sdk::VMContext::ScopedManagedFrame managed_frame{};
+
     for (auto&& cb : *cbs) {
         try {
             if (!cb(hwnd, msg, wparam, lparam)) {
@@ -322,6 +336,10 @@ bool APIProxy::on_pre_gui_draw_element(REComponent* gui_element, void* primitive
     if (cbs == nullptr) {
         return true;
     }
+
+    // GUI elements are drawn on the game thread and the engine's worker threads, outside its update scopes; as in
+    // on_pre_application_entry (#1910).
+    sdk::VMContext::ScopedManagedFrame managed_frame{};
 
     bool any_false = false;
 
