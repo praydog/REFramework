@@ -83,6 +83,18 @@ namespace sdk {
 
     ManagedFrame s_frame{};
 
+    // The game's teardown (begin_shutdown). From then on no frame opens; s_open_frames counts the frames open now
+    // (open_managed_frame up, close_managed_frame down) so the teardown can wait for them.
+    std::atomic<bool> s_shutting_down{false};
+    std::atomic<int32_t> s_open_frames{0};
+
+    // How long begin_shutdown waits, on the game thread, for the frames open when the teardown starts. Measured in
+    // RE4, RE9 and Kunitsu-Gami (#1910): a plugin thread's frame is held 0.05-5 ms (median), 147 ms at most; the wait
+    // took 0.006-1.3 ms when the teardown started; a normal close (WM_CLOSE to exit) takes 3.7-5.3 s. 1 s is ~7x the
+    // longest hold seen and under a third of the shortest close. A frame held longer is held through the teardown (a
+    // plugin that does not end it): waiting longer would only delay the exit, so the wait ends and is logged.
+    constexpr auto SHUTDOWN_FRAME_WAIT = std::chrono::milliseconds{1000};
+
     // Effects of running engine code against a fake thread context (trace_frame_code).
     struct FrameEvent {
         // ContextStored: a scope helper stored the fake context into the slot it was given.
@@ -1249,6 +1261,10 @@ namespace sdk {
     }
 
     sdk::VMContext* sdk::VMContext::open_managed_frame() {
+        if (s_shutting_down.load()) {
+            return nullptr;
+        }
+
         auto ctx = sdk::get_thread_context();
 
         if (ctx == nullptr) {
@@ -1269,12 +1285,22 @@ namespace sdk {
             }
         }
 
+        // Counted before the teardown flag is read again, and begin_shutdown sets the flag before it reads the count:
+        // a frame opening while the teardown starts is either refused here or waited for there.
+        ++s_open_frames;
+
+        if (s_shutting_down.load()) {
+            --s_open_frames;
+            return nullptr;
+        }
+
         enter_managed_frame(ctx);
         return ctx;
     }
 
     void sdk::VMContext::close_managed_frame(VMContext* context) {
         leave_managed_frame(context);
+        --s_open_frames;
     }
 
     sdk::VMContext::ScopedManagedFrame::ScopedManagedFrame()
@@ -1285,6 +1311,31 @@ namespace sdk {
     sdk::VMContext::ScopedManagedFrame::~ScopedManagedFrame() {
         if (m_context != nullptr) {
             close_managed_frame(m_context);
+        }
+    }
+
+    void sdk::VMContext::begin_shutdown(std::string_view entry) {
+        if (s_shutting_down.exchange(true)) {
+            return;
+        }
+
+        const auto open = s_open_frames.load();
+        const auto start = std::chrono::steady_clock::now();
+
+        while (s_open_frames.load() > 0 && std::chrono::steady_clock::now() - start < SHUTDOWN_FRAME_WAIT) {
+            Sleep(1);
+        }
+
+        const auto left = s_open_frames.load();
+        const auto waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+        if (left > 0) {
+            spdlog::error("[ManagedFrame] The game shuts down ({}): no new frames from here on, but {} frame(s) are still open after {:.3f} ms. "
+                "While one is open the engine defers the last releases of the teardown, and destroys those objects only when the VM ends, "
+                "after what they use is gone: a plugin or C# thread must end its frames and stop calling into the game when the game shuts down.",
+                entry, left, waited);
+        } else {
+            spdlog::info("[ManagedFrame] The game shuts down ({}): no new frames from here on ({} were open, ended after {:.3f} ms).", entry, open, waited);
         }
     }
 
@@ -1318,6 +1369,15 @@ namespace sdk {
 
         const auto context = open_managed_frame();
         t_begun_frames.frames.push_back(context);
+
+        if (context == nullptr && s_shutting_down.load()) {
+            static std::atomic<bool> logged{false};
+
+            if (!logged.exchange(true)) {
+                spdlog::warn("[ManagedFrame] begin_managed_frame on thread {} refused: the game shuts down (logged once).", GetCurrentThreadId());
+            }
+        }
+
         return context != nullptr ? ManagedFrameResult::Opened : ManagedFrameResult::NotAvailable;
     }
 

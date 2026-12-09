@@ -77,7 +77,7 @@ public:
         ManagedFrame(const ManagedFrame&) = delete;
         ManagedFrame& operator=(const ManagedFrame&) = delete;
 
-        // false where the frame is not available in this game (REFramework logs why).
+        // false where the frame is not available in this game (REFramework logs why) or the game shuts down.
         bool opened() const {
             return m_opened;
         }

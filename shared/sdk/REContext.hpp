@@ -111,7 +111,7 @@ public:
     enum class ManagedFrameResult {
         Opened,       // begin: a frame was opened
         Ended,        // end: the thread's latest begin was ended (its frame closed, if it opened one)
-        NotAvailable, // begin: the frame is not available in this game (logged); the matching end ends nothing
+        NotAvailable, // begin: the frame is not available in this game (logged), or the game shuts down; the matching end ends nothing
         OtherThread,  // this is not the calling thread's context: nothing was done
         NoBegin,      // end: the thread has no begin left to end: nothing was done
     };
@@ -122,6 +122,14 @@ public:
     // for good.
     ManagedFrameResult begin_managed_frame();
     ManagedFrameResult end_managed_frame();
+
+    // The game's teardown starts (its first Terminate* or Finalize* application entry, on the game thread, before the
+    // entry runs; TerminateScene in every supported game).
+    // The engine destroys the objects whose last release it deferred only when FinalizeVM ends the VM, after the
+    // systems their destructors use are gone; a frame open on any thread during the teardown defers its releases. So
+    // from here on no frame opens (ScopedManagedFrame opens none, begin_managed_frame returns NotAvailable), and this
+    // waits up to 1 s for the frames open now to end; frames still open then are logged.
+    static void begin_shutdown(std::string_view entry);
 
     class Exception : public std::exception {
     public:

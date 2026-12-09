@@ -9,6 +9,7 @@
 #include "sdk/GUIPrimitiveSystem.hpp"
 #include "sdk/Application.hpp"
 #include "sdk/REManagedObject.hpp"
+#include "sdk/REContext.hpp"
 
 #include "Hooks.hpp"
 
@@ -914,6 +915,13 @@ void Hooks::global_application_entry_hook_internal(void* entry, const char* name
     //spdlog::info("{}", name);
 
     auto original = m_application_entry_hooks[name];
+
+    // The engine's teardown starts with its Terminate* entries (TerminateScene first in every game), then runs its
+    // Finalize* entries: no managed frames from here on, and the ones open now end before the teardown runs (#1910,
+    // sdk::VMContext::begin_shutdown).
+    if (const std::string_view entry_name{name}; entry_name.starts_with("Terminate") || entry_name.starts_with("Finalize")) {
+        sdk::VMContext::begin_shutdown(name);
+    }
 
     if (!g_framework->is_game_data_initialized()) {
         return original(entry);

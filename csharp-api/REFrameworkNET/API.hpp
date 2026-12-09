@@ -115,7 +115,9 @@ protected:
 /// Frames nest. Dispose it on the thread that created it (no <c>await</c> inside the <c>using</c>), and before the thread
 /// ends: a frame left open keeps the engine's deferred releases from ever being carried out. A Dispose on another thread
 /// is refused with an InvalidOperationException; a ManagedFrame that is never disposed is logged as an error when it is
-/// finalized.
+/// finalized. When the game shuts down (its first Terminate* / Finalize* application entry), no new frame opens (Opened is false) and
+/// REFramework waits up to 1 s for the open ones: a frame open during the teardown can crash the game at exit, so end
+/// frames promptly and stop calling into the game once it shuts down.
 /// </para>
 /// </summary>
 public ref class ManagedFrame {
@@ -124,7 +126,7 @@ public:
     ~ManagedFrame();
     !ManagedFrame();
 
-    /// <summary>False where the frame is not available in this game (REFramework logs why).</summary>
+    /// <summary>False where the frame is not available in this game (REFramework logs why) or the game shuts down.</summary>
     property bool Opened {
         bool get() { return m_opened; }
     }

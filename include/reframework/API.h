@@ -373,8 +373,13 @@ typedef struct {
     /* whatever begin returned, and before the thread exits: a frame left open keeps the engine's deferred releases from */
     /* ever being carried out (REFramework logs a thread that exits with begins left). ctx is the calling thread's context: */
     /* get_vm_context() on that thread (it creates one for a thread that has none). */
+    /* When the game shuts down (its first Terminate* / Finalize* application entry), REFramework opens no more frames and */
+    /* waits up to 1 s for the open ones to end: a frame open during the teardown makes the engine destroy the teardown's */
+    /* objects only when the VM ends, after the systems they use (a crash at exit). End your frames promptly and stop calling */
+    /* into the game once it shuts down. */
     /* begin returns REFRAMEWORK_ERROR_NONE when it opened a frame; REFRAMEWORK_ERROR_NOT_AVAILABLE when the frame is not */
-    /* available in this game (REFramework logs why; it still counts as a begin, whose end then ends nothing); */
+    /* available in this game (REFramework logs why) or the game shuts down (it still counts as a begin, whose end then */
+    /* ends nothing); */
     /* REFRAMEWORK_ERROR_WRONG_THREAD when ctx is not the calling thread's context (no begin at all). end returns */
     /* REFRAMEWORK_ERROR_NONE when it matched a begin; REFRAMEWORK_ERROR_NO_FRAME when the thread has no begin left to end; */
     /* REFRAMEWORK_ERROR_WRONG_THREAD when ctx is not the calling thread's context. Both do nothing in the error cases. */
