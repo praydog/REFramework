@@ -792,6 +792,58 @@ do
             moved = state
             return true
         end)
+
+    -- A call from re.on_frame that faults inside an engine frame. REFramework's exception cleanup
+    -- (VMContext::cleanup_after_exception) undoes what the engine's native->managed transition left open when the
+    -- managed code faulted: one reference count of the thread context. With REFramework's frame around re.on_frame
+    -- (#1910) the count is 1 before the call and 2 at the fault. The engine's own leave at 2 only counts down; its
+    -- LocalFrameGC and EndGlobalFrame belong to the frame's end, at 0. Run at the fault, they destroy the frame's local
+    -- objects and end REFramework's frame while re.on_frame still runs: the VM's global frame count drops to 0 (engine
+    -- releases are immediate again, the #1910 crash), and REFramework's own EndGlobalFrame at the frame's end takes it
+    -- below 0. The fault: a System.Action whose method the test plugin points at its engine_call_fault, which raises
+    -- the counts as the engine's transition does and then reads through null. System.Action.Invoke() runs it from the
+    -- engine's code (the engine's delegate invoke itself opens no frame: measured in RE2, RE4 and RE9). Games where
+    -- REFramework cleans up with the engine's full cleanup function (used when the separate functions aren't found)
+    -- already only count down there, and where other threads hold engine frames at that moment the VM count stays
+    -- above 0: a pass in those on an unfixed build proves nothing. A last test: on an unfixed build the early
+    -- LocalFrameGC destroys this frame's local objects. When it finds the VM count at 0 with this thread's frame open,
+    -- the test puts the count back to 1 so the rest of the run is not affected. The cleanup leaves the local frame depth
+    -- the transition raised one higher (unfixed and fixed alike): the detail reports it and the test puts it back.
+    S:last_frame_test("a call that faults inside an engine frame from re.on_frame leaves REFramework's frame open", function()
+        H.truthy(rftest_fault_in_engine_call, "rftest_fault_in_engine_call (registered by tests/plugin's rftest_plugin.dll)")
+        local ctx = sdk.to_int64(sdk.get_thread_context())
+        local vm = rftest_peek(ctx + 0x58)
+        local function counters()
+            return s32(rftest_peek(ctx + 0x78, 4)), s32(rftest_peek(ctx + 0x7C, 4)), s32(rftest_peek(vm + 0x458, 4))
+        end
+        local rc0, depth0, count0 = counters()
+        H.truthy(rc0 >= 1, string.format("re.on_frame inside a managed frame (thread reference count %d, VM count %d)",
+            rc0, count0))
+        local d = sdk.create_delegate("System.Action", 1)
+        d:add_ref()
+        d[0] = function() end
+        local retargeted, why = rftest_fault_in_engine_call(d:get_address())
+        H.truthy(retargeted, "delegate method pointed at the plugin's engine_call_fault (" .. tostring(why) .. ")")
+        local faults = rftest_engine_call_faults()
+        local ok, err = pcall(function() d:call("Invoke") end)
+        local rc1, depth1, count1 = counters()
+        local repaired = ""
+        if count1 == 0 and rc1 >= 1 then
+            rftest_poke(vm + 0x458, 1, 4)
+            repaired = "; VM count put back to 1"
+        end
+        if depth1 ~= depth0 then rftest_poke(ctx + 0x7C, depth0, 4) end
+        d:release()
+        H.eq(rftest_engine_call_faults() - faults, 1, "faults in the plugin's engine_call_fault (Invoke reached it)")
+        H.eq(ok, false, "Invoke() of the faulting delegate raised")
+        H.truthy(tostring(err):find("Invoke threw an exception", 1, true), "the invoke's error (" .. tostring(err) .. ")")
+        local detail = string.format("thread reference count %d -> %d, VM global frame count %d -> %d, local frame depth "
+            .. "%d -> %d%s", rc0, rc1, count0, count1, depth0, depth1, repaired)
+        H.eq(rc1, rc0, "thread reference count after the failed call (" .. detail .. ")")
+        H.truthy(count1 >= 1, "VM global frame count after the failed call, with this thread's frame open (0: the "
+            .. "cleanup ended REFramework's frame; " .. detail .. ")")
+        return detail
+    end)
 end
 
 -------------------------------------------------------------------------------------------------------------------

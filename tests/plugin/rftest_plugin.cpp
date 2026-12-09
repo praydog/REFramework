@@ -17,7 +17,8 @@
 //
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
-// its guarded write, and the rftest_two_states_* functions the suite's helper for the two-state test calls.
+// its guarded write, rftest_fault_in_engine_call / rftest_engine_call_faults (a delegate method that faults inside an
+// engine frame) and the rftest_two_states_* functions the suite's helper for the two-state test calls.
 //
 // Build: tests/plugin/build.bat (MSVC, C++20; links dependencies/lua). Install: copy rftest_plugin.dll to
 // reframework/plugins.
@@ -1683,6 +1684,64 @@ int rftest_poke(lua_State* L) {
     return 1;
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// rftest_fault_in_engine_call(delegate_address) for the Lua regression test of a call that faults inside an engine
+// frame: points method 0 of a one-method delegate, which REFramework filled for a Lua callback, at engine_call_fault.
+// Returns true, or false and the reason when the delegate doesn't look as expected (one method, its function inside
+// REFramework's module). rftest_engine_call_faults() returns how often engine_call_fault faulted.
+// ----------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_engine_call_faults{0};
+
+// Stands in for managed code the engine runs from native code. The engine's transition (RE4 0xDEBAC0; the same
+// fields in every supported game) raises the thread context's reference count (+0x78) and local frame depth (+0x7C)
+// by one before the managed code runs, calling BeginGlobalFrame first when the count was 0. It is only used with a
+// frame open (count >= 1), so no BeginGlobalFrame; with none it returns without faulting. Then it faults, as managed
+// code reading through null does: the transition's leave half never runs, and REFramework's invoke finds the counts
+// one higher.
+void engine_call_fault(void* ctx, void*) {
+    auto& reference_count = *(volatile int32_t*)((uint8_t*)ctx + 0x78);
+    if (reference_count < 1) {
+        return;
+    }
+    ++reference_count;
+    ++*(volatile int32_t*)((uint8_t*)ctx + 0x7C);
+    ++g_engine_call_faults;
+    *(volatile int32_t*)nullptr = 0;
+}
+
+int rftest_fault_in_engine_call(lua_State* L) {
+    const auto addr = (uintptr_t)luaL_checkinteger(L, 1);
+    // sdk::Delegate (shared/sdk/REDelegate.hpp): the object header (0x10), uint32 num_methods, then the methods
+    // { object, func, method }.
+    const auto num_methods = addr + 0x10, func = addr + 0x20;
+    uint32_t count{};
+    uintptr_t fn{};
+    if (!is_readable(addr, 0x30) || !copy_guarded(num_methods, &count, sizeof(count)) || !copy_guarded(func, &fn, sizeof(fn))) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, "delegate not readable");
+        return 2;
+    }
+    HMODULE fn_module{}, reframework{};
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)fn, &fn_module);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCWSTR)g_param->functions->log_info, &reframework);
+    if (count != 1 || fn_module == nullptr || fn_module != reframework) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, fmt("num_methods %u, method 0's function %p in module %p (REFramework %p)", count, (void*)fn,
+            (void*)fn_module, (void*)reframework).c_str());
+        return 2;
+    }
+    const auto target = (uintptr_t)&engine_call_fault;
+    lua_pushboolean(L, write_guarded(func, &target, sizeof(target)));
+    lua_pushstring(L, "method 0's function not writable");
+    return 2;
+}
+
+int rftest_engine_call_faults(lua_State* L) {
+    lua_pushinteger(L, g_engine_call_faults.load());
+    return 1;
+}
+
 void on_lua_state_created(lua_State* L) {
     ++g_lua_created;
     // This runs the plugin's own copy of Lua (build.bat compiles dependencies/lua/src) on REFramework's state, and an
@@ -1692,6 +1751,8 @@ void on_lua_state_created(lua_State* L) {
     // checks this at run time.
     lua_register(L, "rftest_peek", rftest_peek);
     lua_register(L, "rftest_poke", rftest_poke);
+    lua_register(L, "rftest_fault_in_engine_call", rftest_fault_in_engine_call);
+    lua_register(L, "rftest_engine_call_faults", rftest_engine_call_faults);
     lua_register(L, "rftest_two_states_request", l_ts_request);
     lua_register(L, "rftest_two_states_begin", l_ts_begin);
     lua_register(L, "rftest_two_states_main", l_ts_main);
