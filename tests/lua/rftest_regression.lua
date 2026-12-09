@@ -807,8 +807,9 @@ do
     -- already only count down there, and where other threads hold engine frames at that moment the VM count stays
     -- above 0: a pass in those on an unfixed build proves nothing. A last test: on an unfixed build the early
     -- LocalFrameGC destroys this frame's local objects. When it finds the VM count at 0 with this thread's frame open,
-    -- the test puts the count back to 1 so the rest of the run is not affected. The cleanup leaves the local frame depth
-    -- the transition raised one higher (unfixed and fixed alike): the detail reports it and the test puts it back.
+    -- the test puts the count back to 1 so the rest of the run is not affected. The transition also raised the local
+    -- frame depth, and its leave never ran: the cleanup must put the depth back too. A depth left one higher (every
+    -- game, before that fix) is a FAIL; the test then puts it back so later frames are not affected.
     S:last_frame_test("a call that faults inside an engine frame from re.on_frame leaves REFramework's frame open", function()
         H.truthy(rftest_fault_in_engine_call, "rftest_fault_in_engine_call (registered by tests/plugin's rftest_plugin.dll)")
         local ctx = sdk.to_int64(sdk.get_thread_context())
@@ -832,16 +833,22 @@ do
             rftest_poke(vm + 0x458, 1, 4)
             repaired = "; VM count put back to 1"
         end
-        if depth1 ~= depth0 then rftest_poke(ctx + 0x7C, depth0, 4) end
+        local depth_repaired = ""
+        if depth1 ~= depth0 then
+            rftest_poke(ctx + 0x7C, depth0, 4)
+            depth_repaired = "; depth put back"
+        end
         d:release()
         H.eq(rftest_engine_call_faults() - faults, 1, "faults in the plugin's engine_call_fault (Invoke reached it)")
         H.eq(ok, false, "Invoke() of the faulting delegate raised")
         H.truthy(tostring(err):find("Invoke threw an exception", 1, true), "the invoke's error (" .. tostring(err) .. ")")
         local detail = string.format("thread reference count %d -> %d, VM global frame count %d -> %d, local frame depth "
-            .. "%d -> %d%s", rc0, rc1, count0, count1, depth0, depth1, repaired)
+            .. "%d -> %d%s%s", rc0, rc1, count0, count1, depth0, depth1, repaired, depth_repaired)
         H.eq(rc1, rc0, "thread reference count after the failed call (" .. detail .. ")")
         H.truthy(count1 >= 1, "VM global frame count after the failed call, with this thread's frame open (0: the "
             .. "cleanup ended REFramework's frame; " .. detail .. ")")
+        H.eq(depth1, depth0, "local frame depth after the failed call (one higher: the cleanup left the faulted "
+            .. "transition's depth; " .. detail .. ")")
         return detail
     end)
 end
