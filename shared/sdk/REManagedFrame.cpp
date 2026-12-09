@@ -860,6 +860,10 @@ namespace sdk {
             spdlog::info("[ManagedFrame]  local frame depth vote {} of {}: +{:x} (counts up and back)", n, votes.depth_candidates, depth);
         }
 
+        for (const auto& [target, n] : votes.unhandled_exception) {
+            spdlog::info("[ManagedFrame]  exception-only call vote {}: {:x}", n, rva(target));
+        }
+
         // Rung 3: the signatures, when the transitions could not be traced at all. The leave comes from
         // VMContext::update_pointers' "Version 2" scan; the enter is its counterpart:
         // cmp dword ptr [rax+rc], 0; jne; mov rcx, rax; call BeginGlobalFrame; inc dword ptr [rbx+rc]; ... inc [rbx+depth]
@@ -1003,30 +1007,61 @@ namespace sdk {
             return;
         }
 
-        // UnhandledException: its handler's strings first, then the call the traces make only with an exception pending.
+        // UnhandledException: the call most traced transitions make only with an exception pending, called only when an
+        // independent source confirms it: its handler's strings lead to it, the existing resolution's leave sequence
+        // calls it, or the existing full cleanup (the engine's leave after a fault) also calls it only with an exception
+        // pending. Without a traced candidate: a single thunk from the strings, else the existing resolution's. An
+        // unconfirmed candidate is not called (logged): a pending exception then waits for the engine's next
+        // transition, as without the frame.
         const auto ue_traced = top_vote(votes.unhandled_exception);
         const auto ue_strings = find_unhandled_exception_by_string();
-        FrameRung ue_rung{FrameRung::Anchor};
+        std::string ue_source{"none: inlined"};
 
-        for (const auto thunk : ue_strings) {
-            if (ue_traced && thunk == ue_traced->first) {
-                s_frame.unhandled_exception = (ContextFn)thunk;
-                ue_rung = FrameRung::StringReference;
+        if (ue_traced && (ue_traced->second * 2 >= votes.traces || std::ranges::find(ue_strings, ue_traced->first) != ue_strings.end())) {
+            const auto candidate = ue_traced->first;
+            std::vector<std::string> confirmed_by{};
+
+            if (std::ranges::find(ue_strings, candidate) != ue_strings.end()) {
+                confirmed_by.emplace_back("its handler's strings");
             }
-        }
 
-        if (s_frame.unhandled_exception == nullptr && ue_traced && ue_traced->second * 2 >= votes.traces) {
-            s_frame.unhandled_exception = (ContextFn)ue_traced->first;
-        }
+            if ((uintptr_t)existing.unhandled_exception == candidate) {
+                confirmed_by.emplace_back("the existing leave sequence");
+            }
 
-        if (s_frame.unhandled_exception == nullptr && ue_strings.size() == 1 && votes.unhandled_exception.empty()) {
+            if (existing.full_cleanup != nullptr) {
+                FrameTraceSetup setup{};
+                setup.context_in_rcx = true;
+                setup.context_dword = s_frame.reference_count_offset;
+                const auto [normal, exceptional] = trace_frame_code_both((uintptr_t)existing.full_cleanup, setup, m);
+                const auto cleanup_calls = exception_only_calls(normal, exceptional);
+
+                if (std::ranges::find(cleanup_calls, candidate) != cleanup_calls.end()) {
+                    confirmed_by.emplace_back("the existing full cleanup");
+                }
+            }
+
+            const auto found_by = fmt::format("the exception-only call of {} of {} traced transitions", ue_traced->second, votes.traces);
+
+            if (confirmed_by.empty()) {
+                ue_source = fmt::format("none: {:x}, {}, is not confirmed", rva(candidate), found_by);
+                spdlog::error("[ManagedFrame] UnhandledException {:x} ({}) is confirmed neither by its handler's strings, the existing leave "
+                    "sequence nor the existing full cleanup: not called. A pending exception at a scope's boundary waits for the engine's "
+                    "next transition.", rva(candidate), found_by);
+            } else {
+                s_frame.unhandled_exception = (ContextFn)candidate;
+                ue_source = found_by + ", confirmed by " + confirmed_by[0];
+
+                for (size_t i = 1; i < confirmed_by.size(); ++i) {
+                    ue_source += " and " + confirmed_by[i];
+                }
+            }
+        } else if (votes.unhandled_exception.empty() && ue_strings.size() == 1) {
             s_frame.unhandled_exception = (ContextFn)ue_strings[0];
-            ue_rung = FrameRung::StringReference;
-        }
-
-        if (s_frame.unhandled_exception == nullptr && existing.unhandled_exception != nullptr && votes.unhandled_exception.empty()) {
+            ue_source = "its handler's strings (no traced transition calls one)";
+        } else if (votes.unhandled_exception.empty() && existing.unhandled_exception != nullptr) {
             s_frame.unhandled_exception = (ContextFn)existing.unhandled_exception;
-            ue_rung = FrameRung::Signature;
+            ue_source = "the existing leave sequence (no traced transition calls one)";
         }
 
         const auto ue = (uintptr_t)s_frame.unhandled_exception;
@@ -1059,7 +1094,7 @@ namespace sdk {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
         spdlog::info("[ManagedFrame] BeginGlobalFrame {:x}, EndGlobalFrame {:x}, LocalFrameGC {:x}", rva((uintptr_t)s_frame.begin_global_frame),
             rva((uintptr_t)s_frame.end_global_frame), rva((uintptr_t)s_frame.local_frame_gc));
-        spdlog::info("[ManagedFrame] UnhandledException {:x} ({})", rva(ue), ue != 0 ? to_string(ue_rung) : "none: inlined");
+        spdlog::info("[ManagedFrame] UnhandledException {:x} ({})", rva(ue), ue_source);
         spdlog::info("[ManagedFrame] enter helper {:x}, leave helper {:x}", rva((uintptr_t)s_frame.enter_helper), rva((uintptr_t)s_frame.leave_helper));
         spdlog::info("[ManagedFrame] context: reference count +{:x} (ReClass referenceCount +{:x}), local frame depth +{:x}, VM +{:x}; VM global frame count +{:x}",
             s_frame.reference_count_offset, offsetof(::REThreadContext, referenceCount), s_frame.local_frame_depth_offset, s_frame.vm_offset,

@@ -1825,8 +1825,17 @@ const char* const MF_OTHER_CONTEXT = "begin_managed_frame / end_managed_frame re
 const char* const MF_SCOPE = "API.hpp ManagedFrame opens a frame for its scope";
 const char* const MF_DEFERRED = "an object the engine releases on a plugin-owned thread inside begin/end_managed_frame stays alive until the frame's end";
 const char* const MF_CONTROL = "an object the engine releases on a plugin-owned thread outside a managed frame is destroyed at once when no thread holds a frame (control)";
+const char* const MF_EXCEPTION = "a managed exception left pending on a plugin-owned thread inside begin/end_managed_frame is handled at the frame's end";
+
+// The thread context's pending managed exception: the object at +0x50 (ReClass UnkThreadContextObject), its pointer at
+// +0x18, as VMContext::has_exception reads it.
+constexpr uintptr_t CONTEXT_EXCEPTION_OBJECT = 0x50, EXCEPTION_OBJECT_PENDING = 0x18;
 
 std::atomic<bool> g_mf_started{false}, g_mf_done{false};
+// The pending-exception test runs on the same thread once MF_EXCEPTION's pending FAIL is written (it could crash the
+// game where the scope calls a wrong UnhandledException); on_present records its result when g_mf_exception_done is set.
+std::atomic<bool> g_mf_exception_go{false}, g_mf_exception_done{false}, g_mf_exception_recorded{false};
+Result g_mf_exception_result{};
 std::atomic<REFrameworkVMContextHandle> g_game_context{}; // the game thread's, from on_pre_update
 std::vector<std::pair<Suite*, Result>> g_mf_results{}; // the thread's; read once g_mf_done is set
 
@@ -1967,6 +1976,8 @@ DWORD WINAPI managed_frame_thread(LPVOID) {
         const auto why = ctx == nullptr ? "get_vm_context() returned null on a plugin-owned thread" : "the functions are missing";
         for (const auto name : {MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) mf_record(g_api, name, false, why);
         for (const auto name : {MF_DEFERRED, MF_CONTROL}) mf_record(g_regression, name, false, why);
+        g_mf_exception_result = Result{MF_EXCEPTION, "FAIL", why};
+        g_mf_exception_done = true;
         g_mf_done = true;
         return 0;
     }
@@ -2107,6 +2118,59 @@ DWORD WINAPI managed_frame_thread(LPVOID) {
     vmc->end_managed_frame(ctx);
 
     g_mf_done = true;
+
+    // A managed exception pending at the frame's end, as managed code leaves it when it throws and nothing catches it:
+    // the frame's leave calls the engine's UnhandledException, which takes it out of the context (has_exception false
+    // right after the end). The test puts a new System.Exception there itself; the engine's handler logs it. Where the
+    // leave doesn't handle it, the test clears it afterwards so the thread's next frame doesn't find it.
+    for (int i = 0; i < 6000 && !g_mf_exception_go; ++i) Sleep(10);
+    g_mf_exception_result = [&]() -> Result {
+        if (!g_mf_exception_go) {
+            return {MF_EXCEPTION, "FAIL", "the pending FAIL was not written within 60 s"};
+        }
+        const auto exception_t = tdb->find_type("System.Exception");
+        if (exception_t == nullptr) {
+            return {MF_EXCEPTION, "FAIL", "System.Exception not found"};
+        }
+        uintptr_t object{}, pending_before{1}, pending_after{1};
+        if (!copy_guarded((uintptr_t)ctx + CONTEXT_EXCEPTION_OBJECT, &object, sizeof(object)) || object == 0 ||
+            !is_readable(object + EXCEPTION_OBJECT_PENDING, sizeof(uintptr_t))) {
+            return {MF_EXCEPTION, "FAIL", fmt("the thread context's exception object (+0x50) is %p", (void*)object)};
+        }
+        const auto begun = vmc->begin_managed_frame(ctx);
+        // Made as managed code makes it (the handler prints its message).
+        const auto exception = exception_t->create_instance();
+        const auto ctor = exception_t->find_method(".ctor(System.String)");
+        const auto message = api->create_managed_string(L"rftest: a managed exception left pending at the frame's end");
+        if (exception == nullptr || ctor == nullptr || message == nullptr ||
+            ctor->invoke(exception, std::vector<void*>{message}).exception_thrown) {
+            vmc->end_managed_frame(ctx);
+            return {MF_EXCEPTION, "FAIL", fmt("System.Exception %p, .ctor(System.String) %p, message %p, or the .ctor threw", (void*)exception,
+                (void*)ctor, (void*)message)};
+        }
+        // One reference for the pending slot (in case the handler releases it) and one kept by the test.
+        exception->add_ref();
+        exception->add_ref();
+        copy_guarded(object + EXCEPTION_OBJECT_PENDING, &pending_before, sizeof(pending_before));
+        const auto target = (uintptr_t)exception;
+        const auto armed = pending_before == 0 && write_guarded(object + EXCEPTION_OBJECT_PENDING, &target, sizeof(target));
+        const auto pending = armed && vmc->has_exception(ctx);
+        const auto ended = vmc->end_managed_frame(ctx);
+        copy_guarded(object + EXCEPTION_OBJECT_PENDING, &pending_after, sizeof(pending_after));
+        const auto still = armed && vmc->has_exception(ctx);
+        if (pending_after != 0 && pending_after == target) {
+            const uintptr_t none{};
+            write_guarded(object + EXCEPTION_OBJECT_PENDING, &none, sizeof(none));
+        }
+        vmc->begin_managed_frame(ctx);
+        exception->release();
+        vmc->end_managed_frame(ctx);
+        const auto ok = begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE && armed && pending && pending_after == 0 && !still;
+        return {MF_EXCEPTION, ok ? "PASS" : "FAIL", fmt("begin %d, end %d; pending slot %p before, exception %p put there (has_exception %d), "
+            "slot %p right after the frame's end (has_exception %d; 0: handled)", begun, ended, (void*)pending_before, (void*)target,
+            pending, (void*)pending_after, still)};
+    }();
+    g_mf_exception_done = true;
     return 0;
 }
 
@@ -2194,6 +2258,13 @@ void on_present() {
             (int)g_hooks_tested.load(), (int)g_ms_done.load());
     }
 
+    // The pending-exception test's result, once its pending FAIL is written (WaitLua below) and the thread is done.
+    if (g_mf_exception_go && g_mf_exception_done && !g_mf_exception_recorded) {
+        g_mf_exception_recorded = true;
+        g_regression.set(g_mf_exception_result.name, g_mf_exception_result.status.c_str(), g_mf_exception_result.detail);
+        g_regression.write();
+    }
+
     switch (g_stage.load()) {
     case Stage::WaitGame:
         if (frame >= 30) {
@@ -2252,7 +2323,9 @@ void on_present() {
             g_regression.set(FOREIGN_SWAPCHAIN, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(SWAPCHAIN_LOCK_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(MF_EXCEPTION, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.write();
+            g_mf_exception_go = true;
 
             // Registering on_lua_state_created after the state exists calls the callback immediately; it then
             // registers another callback. Run on a separate thread: without the fix it deadlocks holding the lock.
