@@ -1825,6 +1825,7 @@ const char* const MF_OTHER_CONTEXT = "begin_managed_frame / end_managed_frame re
 const char* const MF_SCOPE = "API.hpp ManagedFrame opens a frame for its scope";
 const char* const MF_DEFERRED = "an object the engine releases on a plugin-owned thread inside begin/end_managed_frame stays alive until the frame's end";
 const char* const MF_CONTROL = "an object the engine releases on a plugin-owned thread outside a managed frame is destroyed at once when no thread holds a frame (control)";
+const char* const MF_LOCALS = "an object a plugin-owned thread creates inside begin/end_managed_frame that nothing holds is collected at the frame's end";
 const char* const MF_EXCEPTION = "a managed exception left pending on a plugin-owned thread inside begin/end_managed_frame is handled at the frame's end";
 
 // The thread context's pending managed exception: the object at +0x50 (ReClass UnkThreadContextObject), its pointer at
@@ -1975,7 +1976,7 @@ DWORD WINAPI managed_frame_thread(LPVOID) {
     if (!exists || ctx == nullptr) {
         const auto why = ctx == nullptr ? "get_vm_context() returned null on a plugin-owned thread" : "the functions are missing";
         for (const auto name : {MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) mf_record(g_api, name, false, why);
-        for (const auto name : {MF_DEFERRED, MF_CONTROL}) mf_record(g_regression, name, false, why);
+        for (const auto name : {MF_DEFERRED, MF_CONTROL, MF_LOCALS}) mf_record(g_regression, name, false, why);
         g_mf_exception_result = Result{MF_EXCEPTION, "FAIL", why};
         g_mf_exception_done = true;
         g_mf_done = true;
@@ -2109,6 +2110,32 @@ DWORD WINAPI managed_frame_thread(LPVOID) {
             mf_record(g_regression, MF_DEFERRED, why.empty() && begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE &&
                 in_frame.read && in_frame.reference_count >= 1 && in_frame.vm_count >= 1 && p.stored == 1 && p.before == 2 &&
                 p.count == 1 && p.after == 2 && a_count == 0, why.empty() ? detail : why + "; " + detail);
+        }
+    }
+
+    // The thread's locals: on a thread the game doesn't run no engine transition collects them, so the frame's end must
+    // (its LocalFrameGC). LocalFrameGC rewinds the thread's page to its high-water mark (the end of the last add_ref'd
+    // object in it) and zero-fills everything above, which collects the locals there (reframework#engine-invariants).
+    // keep, add_ref'd, holds the page and sets that mark; second, the next new array in the page, is never stored
+    // anywhere: a local (negative count) inside the frame, zeroed (count 0) when the frame ends, while keep stays at 1.
+    // Without the collection second stays a local for good, with every other local the thread made.
+    {
+        EnginePair p{};
+        const auto begun = vmc->begin_managed_frame(ctx);
+        const auto why = new_engine_pair(object_t, p);
+        if (p.keep != nullptr) held.push_back(p.keep);
+        const auto local = why.empty() ? count_at((uintptr_t)p.second) : INT32_MIN;
+        const auto ended = vmc->end_managed_frame(ctx);
+        const auto after = why.empty() ? count_at((uintptr_t)p.second) : INT32_MIN;
+        const auto keep_after = why.empty() ? count_at((uintptr_t)p.keep) : INT32_MIN;
+
+        if (!why.empty()) {
+            mf_skip(g_regression, MF_LOCALS, why);
+        } else {
+            mf_record(g_regression, MF_LOCALS, begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE && local < 0 && after == 0 &&
+                keep_after == 1, fmt("begin %d, end %d; unheld array count %d in the frame (negative: a local), %d right after the frame's end "
+                "(0: collected); kept array %d; page count %d (array below the kept one %d)", begun, ended, local, after, keep_after,
+                count_at(p.page), count_at((uintptr_t)p.a)));
         }
     }
 
@@ -2292,7 +2319,7 @@ void on_present() {
             } else {
                 const auto why = fmt("the plugin-owned thread did not finish within %d frames", 3000 + MANAGED_FRAME_BOUND);
                 for (const auto name : {MF_EXISTS, MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) g_api.record(name, false, why);
-                for (const auto name : {MF_DEFERRED, MF_CONTROL}) g_regression.record(name, false, why);
+                for (const auto name : {MF_DEFERRED, MF_CONTROL, MF_LOCALS}) g_regression.record(name, false, why);
             }
 
             auto& S = g_api;

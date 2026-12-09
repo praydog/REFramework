@@ -126,6 +126,7 @@ public class RfTestCsharp {
         lock (s_lock) {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
+            Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
         }
         try {
             RunTests();
@@ -165,17 +166,19 @@ public class RfTestCsharp {
     static readonly List<object> s_frameObjects = new();
 
     static void FrameThreadMain() {
-        string status = "FAIL", detail;
-        try {
-            detail = FrameThreadPair();
-            status = "PASS";
-        } catch (SkipException e) {
-            status = "SKIP";
-            detail = e.Message;
-        } catch (Exception e) {
-            detail = e.Message;
+        foreach (var (name, test) in new (string, Func<string>)[] { (FrameThreadTest, FrameThreadPair), (FrameLocalsTest, FrameLocals) }) {
+            string status = "FAIL", detail;
+            try {
+                detail = test();
+                status = "PASS";
+            } catch (SkipException e) {
+                status = "SKIP";
+                detail = e.Message;
+            } catch (Exception e) {
+                detail = e.Message;
+            }
+            Record(name, status, detail);
         }
-        Record(FrameThreadTest, status, detail);
         lock (s_lock) {
             if (!s_mainDone) return;
         }
@@ -198,29 +201,7 @@ public class RfTestCsharp {
             opened = frame.Opened;
             holder = objectT.CreateManagedArray(2).Globalize();
             s_frameObjects.Add(holder);
-            // New arrays until one is the first object (k = 4) of a page that is still local (count < 0, and k = 0 for
-            // the page itself) and the next one lands in the same page, as new_page_pair in the Lua suite.
-            ManagedObject first = null;
-            long firstPage = 0;
-            for (int i = 0; i < 400 && a == null; i++) {
-                var arr = objectT.CreateManagedArray(4);
-                s_frameObjects.Add(arr);
-                var p = PageAt(AddrOf(arr));
-                if (first != null && p == firstPage) {
-                    a = first; keep = arr; page = p;
-                    break;
-                }
-                first = null;
-                if (SlotAt(AddrOf(arr)) == 4 && p != 0 && CountAt(p) < 0 && SlotAt(p) == 0) { first = arr; firstPage = p; }
-            }
-            if (a == null) throw new SkipException("no new System.Object[4] array started a local engine page in 400 allocations");
-            second = objectT.CreateManagedArray(4);
-            s_frameObjects.Add(second);
-            keep.Globalize();
-            if (CountAt(page) != 1 || CountAt(AddrOf(keep)) != 1 || PageAt(AddrOf(second)) != page) {
-                throw new SkipException($"engine page layout not recognized: page count {CountAt(page)}, kept array count " +
-                    $"{CountAt(AddrOf(keep))}, next array in the page {PageAt(AddrOf(second)) == page}");
-            }
+            NewPagePair(objectT, out a, out keep, out second, out page);
             setValue.Invoke(holder, new object[] { a, 0 });
             stored = CountAt(AddrOf(a));
             before = CountAt(page);
@@ -245,6 +226,65 @@ public class RfTestCsharp {
         Eq(count, 1, "array count right after SetValue(null) (0: the engine destroyed it at once; " + detail + ")");
         Eq(after, 2, "page count right after SetValue(null) (" + detail + ")");
         Eq(aCount, 0, "array count within 10 s of the frame's end (the release must still happen; " + detail + ")");
+        return detail;
+    }
+
+    // New arrays until one is the first object (k = 4) of a page that is still local (count < 0, and k = 0 for the page
+    // itself) and the next one lands in the same page, as new_page_pair in the Lua suite: a and keep. keep is made global
+    // (Globalize: the page then has one reference, keep's), second is the next array in the page; a stays a local.
+    static void NewPagePair(TypeDefinition objectT, out ManagedObject a, out ManagedObject keep, out ManagedObject second, out long page) {
+        a = null; keep = null; page = 0;
+        ManagedObject first = null;
+        long firstPage = 0;
+        for (int i = 0; i < 400 && a == null; i++) {
+            var arr = objectT.CreateManagedArray(4);
+            s_frameObjects.Add(arr);
+            var p = PageAt(AddrOf(arr));
+            if (first != null && p == firstPage) {
+                a = first; keep = arr; page = p;
+                break;
+            }
+            first = null;
+            if (SlotAt(AddrOf(arr)) == 4 && p != 0 && CountAt(p) < 0 && SlotAt(p) == 0) { first = arr; firstPage = p; }
+        }
+        if (a == null) throw new SkipException("no new System.Object[4] array started a local engine page in 400 allocations");
+        second = objectT.CreateManagedArray(4);
+        s_frameObjects.Add(second);
+        keep.Globalize();
+        if (CountAt(page) != 1 || CountAt(AddrOf(keep)) != 1 || PageAt(AddrOf(second)) != page) {
+            throw new SkipException($"engine page layout not recognized: page count {CountAt(page)}, kept array count " +
+                $"{CountAt(AddrOf(keep))}, next array in the page {PageAt(AddrOf(second)) == page}");
+        }
+    }
+
+    // The thread's locals (#1910): on a thread the game doesn't run no engine transition collects them, so the
+    // ManagedFrame's end must (its LocalFrameGC). LocalFrameGC rewinds the thread's page to its high-water mark (the end
+    // of the last Globalized object in it) and zero-fills everything above, which collects the locals there
+    // (reframework#engine-invariants). keep, Globalized, holds the page and sets that mark; second, the next new array in
+    // the page, is never stored anywhere: a local (negative count) inside the frame, zeroed (count 0) when the frame
+    // ends, while keep stays at 1. Without the collection second stays a local for good, with every other local the
+    // thread made.
+    const string FrameLocalsTest = "an object a C# thread creates inside a ManagedFrame that nothing holds is collected at the frame's end";
+
+    static string FrameLocals() {
+        var objectT = Type("System.Object");
+        ManagedObject a, keep, second;
+        long page;
+        int local;
+        bool opened;
+        using (var frame = new ManagedFrame()) {
+            opened = frame.Opened;
+            NewPagePair(objectT, out a, out keep, out second, out page);
+            local = CountAt(AddrOf(second));
+        }
+        var after = CountAt(AddrOf(second));
+        var keepAfter = CountAt(AddrOf(keep));
+        var detail = $"frame opened {opened}; unheld array count {local} in the frame (negative: a local), {after} right after the frame's " +
+            $"end (0: collected); kept array {keepAfter}; page count {CountAt(page)} (array below the kept one {CountAt(AddrOf(a))})";
+        Check(opened, "ManagedFrame opened a frame (" + detail + ")");
+        Check(local < 0, "the array is a local inside the frame (" + detail + ")");
+        Eq(after, 0, "unheld array count right after the frame's end (" + detail + ")");
+        Eq(keepAfter, 1, "kept array count right after the frame's end (" + detail + ")");
         return detail;
     }
 
