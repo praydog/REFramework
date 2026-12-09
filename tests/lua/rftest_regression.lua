@@ -651,6 +651,70 @@ do
             .. "still happen, within %d frames)", frame - 1, RELEASE_BOUND))
         return string.format("released array destroyed %d frames after release()", frame - 1)
     end)
+
+    -- The same last release made by the engine itself, inside a method a script calls from re.on_frame (issue #1910).
+    -- System.Array.SetValue stores a new array into a kept array: the engine's add_ref makes the new array and its page
+    -- global. SetValue(nil) at that index is the engine's release, 1 -> 0. Inside the engine's update scopes that
+    -- release is queued until after the local cleanup and the array stays at count 1. re.on_frame runs outside them, so
+    -- the engine destroys the array at once and releases its page reference while the thread still allocates from the
+    -- page. REFramework's own deferred release (above) never sees this release. Repeated 100 times a frame from
+    -- re.on_frame, it crashed RE4 within the first second in 3 of 3 runs; the same calls from a game update method ran
+    -- 714,000 times per run without a crash. keep holds the page, so an unfixed build records the failure instead of
+    -- freeing it.
+    local SET_VALUE = "SetValue(System.Object, System.Int32)"
+    -- The engine's store and release on a new array whose page keep holds. Returns what check_engine_release needs.
+    -- The engine carries out deferred releases at the end of a frame only when it holds two or more (EndGlobalFrame
+    -- flushes when its queue count is above 1: RE2, RE4, RE9, SF6, DMC5, Kunitsu-Gami); a single one waits for the next.
+    -- DMC5's title defers none of its own (one deferred release stayed queued for 40 frames, and was carried out the frame
+    -- after a second one arrived), so the pair is followed by the same store and release on a second new array in keep's
+    -- page.
+    local function engine_release_pair()
+        H.truthy(rftest_peek, "rftest_peek (registered by tests/plugin's rftest_plugin.dll)")
+        local set_value = sdk.find_type_definition("System.Array"):get_method(SET_VALUE)
+        if set_value == nil then H.skip("System.Array." .. SET_VALUE .. " is not in this game") end
+        local holder = sdk.create_managed_array("System.Object", 2):add_ref()
+        local a, keep = new_page_pair(400)
+        if a == nil then H.skip("no new System.Object[4] array started a local engine page in 400 allocations") end
+        local second = sdk.create_managed_array("System.Object", 4)
+        keep.arr:add_ref()
+        if count_of(a.page) ~= 1 or count_of(keep.addr) ~= 1 or page_of(second:get_address()) ~= a.page then
+            kept[#kept + 1] = keep.arr
+            H.skip(string.format("engine page layout not recognized: page count %s, array count %s, next array in "
+                .. "the page %s", tostring(count_of(a.page)), tostring(count_of(keep.addr)),
+                tostring(page_of(second:get_address()) == a.page)))
+        end
+        set_value:call(holder, a.arr, 0)
+        local stored, before = count_of(a.addr), count_of(a.page)
+        set_value:call(holder, nil, 0)
+        local count, after = count_of(a.addr), count_of(a.page)
+        set_value:call(holder, second, 1)
+        set_value:call(holder, nil, 1)
+        return { a = a, keep = keep, holder = holder, stored = stored, before = before, count = count, after = after }
+    end
+    -- Polls the released array from the second frame after the pair (made in frame pair_frame) until the engine destroyed
+    -- it; then the checks. false while waiting, the detail when done.
+    local function check_engine_release(e, frame, pair_frame)
+        if frame < pair_frame + 2 then return false end
+        local a_count = count_of(e.a.addr)
+        if a_count ~= 0 and frame - pair_frame < RELEASE_BOUND then return false end
+        e.keep.arr:release()
+        e.holder:release()
+        H.eq(e.stored, 1, "new array's engine count once SetValue stored it")
+        H.eq(e.before, 2, "page count with both arrays global")
+        H.eq(e.count, 1, "engine count right after SetValue(nil) (0: the engine destroyed it at once)")
+        H.eq(e.after, 2, "page count right after SetValue(nil) (1: the engine released the page reference at once)")
+        H.eq(a_count, 0, string.format("array's engine count %d frames after SetValue(nil) (the release must still "
+            .. "happen, within %d frames)", frame - pair_frame, RELEASE_BOUND))
+        return string.format("array destroyed %d frames after SetValue(nil)", frame - pair_frame)
+    end
+    local estate
+    S:frame_test("an object the engine releases inside a call from re.on_frame stays alive until its local cleanup", function(frame)
+        if frame == 1 then
+            estate = engine_release_pair()
+            return false
+        end
+        return check_engine_release(estate, frame, 1)
+    end)
 end
 
 -------------------------------------------------------------------------------------------------------------------
