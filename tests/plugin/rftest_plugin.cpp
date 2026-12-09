@@ -1698,8 +1698,69 @@ void on_lua_state_created(lua_State* L) {
 }
 void on_imgui_frame(REFImGuiFrameCbData*) { ++g_imgui_frames; }
 
+// The engine frame state a plugin callback runs in (#1910): the lowest reference count of the calling thread's
+// context (+0x78) and the lowest VM global frame count ([context+0x58]+0x458) seen in the callback, over the run.
+// Application entries and GUI element drawing run outside the engine's update scopes (both 0 in RE2, RE4 and RE9 on
+// master); the #1910 stress (100 engine store/release pairs a frame) from a plugin's application-entry callbacks
+// crashed RE4 on master within 18 s. REFramework opens an engine frame around these dispatches; inside one both
+// counts are at least 1. The Lua twins of these tests check the engine's deferred release itself.
+struct FrameState {
+    std::atomic<int> samples{0};
+    std::atomic<int> min_reference_count{INT32_MAX};
+    std::atomic<int> min_vm_count{INT32_MAX};
+
+    void sample() {
+        auto* ctx = (uint8_t*)g_param->sdk->functions->get_vm_context();
+        if (ctx == nullptr) {
+            return;
+        }
+        int32_t rc{}, count{};
+        uintptr_t vm{};
+        if (!copy_guarded((uintptr_t)ctx + 0x78, &rc, sizeof(rc)) || !copy_guarded((uintptr_t)ctx + 0x58, &vm, sizeof(vm)) ||
+            !is_readable(vm + 0x458, sizeof(count)) || !copy_guarded(vm + 0x458, &count, sizeof(count))) {
+            return;
+        }
+        ++samples;
+        for (auto [slot, v] : {std::pair{&min_reference_count, rc}, std::pair{&min_vm_count, count}}) {
+            auto cur = slot->load();
+            while (v < cur && !slot->compare_exchange_weak(cur, v)) {}
+        }
+    }
+
+    void record(const char* name) {
+        const auto n = samples.load();
+        g_regression.record(name, n > 0 && min_reference_count >= 1 && min_vm_count >= 1,
+            n > 0 ? fmt("%d calls: lowest thread reference count %d, lowest VM global frame count %d", n,
+                min_reference_count.load(), min_vm_count.load()) : std::string{"the callback never ran"});
+    }
+};
+FrameState g_pre_update_frame{}, g_post_update_frame{}, g_gui_draw_frame{}, g_message_frame{};
+
+bool on_pre_gui_draw(void*, void*) {
+    g_gui_draw_frame.sample();
+    return true;
+}
+
+// Window messages reach plugins on the thread that runs the game window's procedure (not the game thread in RE2). The
+// stress from a plugin's on_message crashed RE2 on master. on_pre_update posts WM_NULL to the game window so the
+// callback runs in every game.
+bool on_message_frame(void*, unsigned int, unsigned long long, long long) {
+    g_message_frame.sample();
+    return true;
+}
+
 void on_pre_update() {
     ++g_pre_update;
+    g_pre_update_frame.sample();
+
+    static const HWND game_wnd = [] {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+        return swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&desc)) ? desc.OutputWindow : HWND{};
+    }();
+    if (game_wnd != nullptr && g_message_frame.samples < 60) {
+        PostMessageW(game_wnd, WM_NULL, 0, 0);
+    }
 
     if (g_runtime_requested) {
         g_runtime_requested = false;
@@ -1720,6 +1781,7 @@ void on_pre_update() {
 
 void on_post_update() {
     ++g_post_update;
+    g_post_update_frame.sample();
 
     // add_hook installs immediately; exercise it from the game thread a few frames after installing.
     // g_hooks_tested is set only once the test has recorded its results: on_present writes the file as soon as it sees it.
@@ -1765,8 +1827,10 @@ void on_present() {
         break;
 
     case Stage::WaitLua:
-        // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames.
-        if (g_hooks_tested && g_ms_done && (lua_suites_done() || g_stage_frame > 3000)) {
+        // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames, and for the game's
+        // first GUI element (MH Wilds draws none for 480 to 540 frames after the scripts load), at most 1800 frames.
+        if (g_hooks_tested && g_ms_done && (lua_suites_done() || g_stage_frame > 3000) &&
+            (g_gui_draw_frame.samples > 0 || g_stage_frame > 1800)) {
             auto& S = g_api;
             // Late, not in api_runtime_tests: by now the game has created most of its managed singletons, which is
             // when a fixed-size buffer in the wrapper runs out.
@@ -1783,6 +1847,11 @@ void on_present() {
             g_param->functions->unlock_lua();
             S.record("lock_lua / unlock_lua", true);
             S.write();
+
+            g_pre_update_frame.record("on_pre_application_entry(UpdateBehavior) callbacks run inside an engine frame");
+            g_post_update_frame.record("on_post_application_entry(UpdateBehavior) callbacks run inside an engine frame");
+            g_gui_draw_frame.record("on_pre_gui_draw_element callbacks run inside an engine frame");
+            g_message_frame.record("on_message callbacks run inside an engine frame");
 
             g_regression.set(REENTRANT_LUA_CREATED, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(REENTRANT_PRESENT, "FAIL", "pending: did not finish (deadlock?)");
@@ -1901,5 +1970,7 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
         f->on_imgui_frame(on_imgui_frame));
     g_api.record("on_pre_application_entry rejects an empty name", !f->on_pre_application_entry("", on_pre_update));
     g_reset_cb_registered = f->on_device_reset(on_device_reset_counted);
+    f->on_pre_gui_draw_element((REFOnPreGuiDrawElementCb)on_pre_gui_draw);
+    f->on_message(on_message_frame);
     return true;
 }

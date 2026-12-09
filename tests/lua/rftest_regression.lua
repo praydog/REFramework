@@ -715,6 +715,83 @@ do
         end
         return check_engine_release(estate, frame, 1)
     end)
+
+    -- The same from REFramework's other callbacks that run outside the engine's update scopes (measured in RE2, RE4 and
+    -- RE9: reference count 0 and VM count 0 in each): application entries before and after the engine's function, GUI
+    -- element drawing (the game thread and the engine's worker threads) and transform updates (worker threads). The
+    -- #1910 stress (100 engine store/release pairs a frame) from each of these crashed RE4 on master within 16 s. The
+    -- callback makes the pair once, the frame test asks for it and polls. install(fn) registers the callback and returns
+    -- true, or false while what it needs doesn't exist yet (it is retried each frame). A callback that never runs within
+    -- bound frames (CALLBACK_BOUND unless given) is a FAIL.
+    local CALLBACK_BOUND = 300
+    local function callback_release_test(test_name, install, bound)
+        bound = bound or CALLBACK_BOUND
+        local wanted, result, pair_frame, test_frame = false, nil, nil, 0
+        local function in_callback()
+            if not wanted or result ~= nil then return end
+            result = table.pack(pcall(engine_release_pair))
+            pair_frame = test_frame
+        end
+        S:frame_test(test_name, function(frame)
+            test_frame = frame
+            if not wanted then
+                wanted = install(in_callback)
+                if not wanted and frame >= bound then H.truthy(false, "callback installed within " .. bound .. " frames") end
+                return false
+            end
+            if result == nil then
+                if frame >= bound then H.truthy(false, "the callback ran within " .. bound .. " frames") end
+                return false
+            end
+            if not result[1] then error(result[2], 0) end
+            return check_engine_release(result[2], frame, pair_frame)
+        end)
+    end
+    callback_release_test("an object the engine releases inside a call from re.on_pre_application_entry stays alive until its local cleanup",
+        function(fn) re.on_pre_application_entry("UpdateBehavior", fn); return true end)
+    callback_release_test("an object the engine releases inside a call from re.on_application_entry stays alive until its local cleanup",
+        function(fn) re.on_application_entry("UpdateBehavior", fn); return true end)
+    -- The GUI callbacks run only once the game draws GUI elements: MH Wilds draws its first one 480 to 540 frames after
+    -- the scripts load (master and fixed builds alike), the other 19 games within the first 300.
+    local GUI_BOUND = 1800
+    callback_release_test("an object the engine releases inside a call from re.on_pre_gui_draw_element stays alive until its local cleanup",
+        function(fn) re.on_pre_gui_draw_element(function() fn(); return true end); return true end, GUI_BOUND)
+    callback_release_test("an object the engine releases inside a call from re.on_gui_draw_element stays alive until its local cleanup",
+        function(fn) re.on_gui_draw_element(function() fn() end); return true end, GUI_BOUND)
+    -- A transform the test moves itself. The update_transform callback runs when the engine's scene job updates a
+    -- transform. At the title that is only the primary camera's in RE4 and DMC5, and none at all in SF6, MH Rise, AAJT,
+    -- Onimusha 2 and MMSF (up to 1140 scene transforms hooked there). A GameObject made in the scene's first folder and
+    -- moved in re.on_pre_application_entry("UpdateBehavior"), before the scene update, is updated every frame on the
+    -- engine's worker threads; moved from re.on_frame, after the scene update, it never is. The first update after the
+    -- install makes the pair (the install runs in the frame test, which holds the Lua state until the test is waiting);
+    -- the GameObject is destroyed at the next UpdateBehavior.
+    local moved
+    re.on_pre_application_entry("UpdateBehavior", function()
+        if moved == nil then return end
+        if moved.done then
+            moved.go:call("destroy(via.GameObject)", moved.go)
+            moved.go:release()
+            moved = nil
+            return
+        end
+        moved.n = moved.n + 1
+        moved.transform:call("set_Position", Vector3f.new((moved.n % 100) * 0.01, 1000.0, 0.0))
+    end)
+    callback_release_test("an object the engine releases inside a call from a transform's hook_update stays alive until its local cleanup",
+        function(fn)
+            local scene = sdk.call_native_func(sdk.get_native_singleton("via.SceneManager"),
+                sdk.find_type_definition("via.SceneManager"), "get_CurrentScene()")
+            local go = sdk.find_type_definition("via.GameObject"):get_method("create(System.String, via.Folder)")
+                :call(nil, "rftest_hook_update", scene:call("get_FirstFolder()"))
+            go:add_ref()
+            local state = { go = go, transform = go:call("get_Transform"), n = 0, done = false }
+            state.transform:hook_update(function()
+                fn()
+                state.done = true
+            end)
+            moved = state
+            return true
+        end)
 end
 
 -------------------------------------------------------------------------------------------------------------------
