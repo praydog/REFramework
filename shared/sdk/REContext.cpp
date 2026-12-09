@@ -489,6 +489,12 @@ namespace sdk {
         
         std::unique_lock _{s_pointers_mtx};
 
+        // Another thread may have finished while this one waited for the lock: the managed frame's resolution (#1910)
+        // takes up to 2 s, and running it twice would rewrite what scopes read.
+        if (s_fully_updated_vm_context_pointers) {
+            return;
+        }
+
         utility::ScopeGuard sg{[] {
             s_fully_updated_vm_context_pointers = true;
         }};
