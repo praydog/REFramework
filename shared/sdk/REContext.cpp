@@ -622,8 +622,12 @@ namespace sdk {
                 this->unhandled_exception();
             }
 
-            this->local_frame_gc();
-            this->end_global_frame();
+            // Like the engine's own leave, only when the count reaches 0: an outer frame (REFramework's own around its
+            // callbacks, #1910) stays open until it ends itself.
+            if (reference_count == 0) {
+                this->local_frame_gc();
+                this->end_global_frame();
+            }
         } else if (count_delta == 0) {
             spdlog::info("No fix necessary");
         }
