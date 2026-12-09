@@ -2327,6 +2327,65 @@ void on_pre_terminate_scene() {
     SetEvent(g_shutdown_seen_event);
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// A begin_managed_frame a callback leaves open (#1910). It keeps the VM's global frame count above 0, so the engine
+// carries out no thread's deferred releases, and a thread that keeps running (the game thread) is never logged at its
+// exit. REFramework's dispatch logs it when it ends, once per thread. The game thread's post-UpdateBehavior callback
+// begins a frame in LEFT_OPEN_BEGINS consecutive frames without ending it (a plugin that forgets its end every frame),
+// then ends them all in the next one, so the rest of the run has its deferred releases again. Then it counts the log
+// lines that name the game thread: exactly one. It starts once the Lua suites and the managed frame thread are done
+// (their tests read the VM's global frame count); on_present records the result.
+// ----------------------------------------------------------------------------------------------------------------
+const char* const MF_LEFT_OPEN = "a begin_managed_frame a callback leaves open is logged when the dispatch ends, once per thread";
+constexpr int LEFT_OPEN_BEGINS = 5;
+std::atomic<bool> g_lo_done{false};
+bool g_lo_recorded{false}; // on_present's
+Result g_lo_result{};
+
+// One step per post-UpdateBehavior call on the game thread.
+void left_open_step() {
+    static int step{};
+    static FrameCounters before{};
+    static std::string begins{};
+    static bool begins_ok{true};
+
+    const auto vmc = g_param->sdk->vm_context;
+    const auto ctx = (REFrameworkVMContextHandle)g_param->sdk->functions->get_vm_context();
+    if (vmc->begin_managed_frame == nullptr || vmc->end_managed_frame == nullptr) {
+        g_lo_result = Result{MF_LEFT_OPEN, "FAIL", "begin_managed_frame / end_managed_frame are missing"};
+        g_lo_done = true;
+        return;
+    }
+
+    if (step < LEFT_OPEN_BEGINS) {
+        if (step == 0) {
+            before = read_frame_counters(ctx);
+        }
+        const auto r = vmc->begin_managed_frame(ctx);
+        begins += fmt("%s%d", step == 0 ? "" : ", ", r);
+        begins_ok = begins_ok && r == REFRAMEWORK_ERROR_NONE;
+        ++step;
+        return;
+    }
+
+    std::string ends{};
+    bool ends_ok{true};
+    for (int i = 0; i < LEFT_OPEN_BEGINS; ++i) {
+        const auto r = vmc->end_managed_frame(ctx);
+        ends += fmt("%s%d", i == 0 ? "" : ", ", r);
+        ends_ok = ends_ok && r == REFRAMEWORK_ERROR_NONE;
+    }
+    const auto extra = vmc->end_managed_frame(ctx);
+    const auto after = read_frame_counters(ctx);
+    std::filesystem::path log{};
+    const auto lines = count_log_lines(fmt("[ManagedFrame] Thread %lu left ", GetCurrentThreadId()), log);
+    const auto ok = begins_ok && ends_ok && extra == REFRAMEWORK_ERROR_NO_FRAME && after.same_thread_state(before) && lines == 1;
+    g_lo_result = Result{MF_LEFT_OPEN, ok ? "PASS" : "FAIL", fmt("begins in %d callbacks: %s; then ends %s, extra end %d; game thread %s before, "
+        "%s after; log lines naming game thread %lu as having left a begin open: %d (want 1; %s)", LEFT_OPEN_BEGINS, begins.c_str(), ends.c_str(),
+        extra, before.str().c_str(), after.str().c_str(), GetCurrentThreadId(), lines, lines < 0 ? "no log found" : log.string().c_str())};
+    g_lo_done = true;
+}
+
 void on_pre_update() {
     ++g_pre_update;
     g_pre_update_frame.sample();
@@ -2380,6 +2439,11 @@ void on_post_update() {
         g_mf_started = true;
         CreateThread(nullptr, 0, managed_frame_thread, nullptr, 0, nullptr);
     }
+
+    // A begin left open by a callback, once the pending FAIL is written (WaitLua in on_present).
+    if (!g_lo_done && g_stage.load() >= Stage::LuaCreated) {
+        left_open_step();
+    }
 }
 
 bool lua_suites_done() {
@@ -2402,6 +2466,13 @@ void on_present() {
     if (g_mf_exception_go && g_mf_exception_done && !g_mf_exception_recorded) {
         g_mf_exception_recorded = true;
         g_regression.set(g_mf_exception_result.name, g_mf_exception_result.status.c_str(), g_mf_exception_result.detail);
+        g_regression.write();
+    }
+
+    // The left-open test's result, once the game thread is done with it.
+    if (g_lo_done && !g_lo_recorded) {
+        g_lo_recorded = true;
+        g_regression.set(g_lo_result.name, g_lo_result.status.c_str(), g_lo_result.detail);
         g_regression.write();
     }
 
@@ -2464,6 +2535,7 @@ void on_present() {
             g_regression.set(SWAPCHAIN_LOCK_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(MF_EXCEPTION, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(MF_LEFT_OPEN, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(MF_SHUTDOWN, "FAIL", "at shutdown: not run (the game exited without running its TerminateScene entry, "
                 "REFramework did not call on_pre_application_entry(TerminateScene), or the game ended before the result was written)");
             g_regression.write();
