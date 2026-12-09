@@ -546,17 +546,35 @@ namespace sdk {
         return effect;
     }
 
-    // Direct calls of `target` (the call instructions).
-    std::vector<uintptr_t> find_call_sites(uintptr_t target) {
-        auto refs = utility::scan_relative_references(utility::get_executable(), target, [](uintptr_t ref) {
-            return *(uint8_t*)(ref - 1) == 0xE8;
-        });
+    // The direct calls (opcode 0xE8) or jumps (0xE9) to `target`: the instruction addresses. Scanned on this thread
+    // only: the resolution runs while every other thread of the game is frozen (resolve_while_frozen), and kananlib's
+    // scan_relative_references splits its scan over a ConcRT parallel_for, whose first use creates threads and loads
+    // advapi32. A hook on LoadLibraryExW (the Steam overlay's) then waits for a lock that a frozen game thread holds:
+    // DRDR hung this way (Part 6). No other thread and no loader call during the freeze.
+    std::vector<uintptr_t> find_branches_to(uintptr_t target, uint8_t opcode) {
+        const auto module = (uintptr_t)utility::get_executable();
+        const auto size = utility::get_module_size(utility::get_executable()).value_or(0);
+        std::vector<uintptr_t> out{};
 
-        for (auto& ref : refs) {
-            --ref;
+        if (size <= sizeof(void*)) {
+            return out;
         }
 
-        return refs;
+        const auto start = module + 1; // the filter reads the opcode byte before each reference
+        const auto end = module + size - sizeof(void*);
+        const auto filter = [opcode](uintptr_t ref) { return *(uint8_t*)(ref - 1) == opcode; };
+
+        for (auto ref = utility::scan_relative_reference(start, end - start, target, filter); ref && *ref < end;
+             ref = utility::scan_relative_reference(*ref + 1, end - (*ref + 1), target, filter)) {
+            out.push_back(*ref - 1);
+        }
+
+        return out;
+    }
+
+    // Direct calls of `target` (the call instructions).
+    std::vector<uintptr_t> find_call_sites(uintptr_t target) {
+        return find_branches_to(target, 0xE8);
     }
 
     // Calls of `target` inside the functions referencing the wide string `str`.
@@ -594,13 +612,8 @@ namespace sdk {
     // exception, clear it, jmp to the VM's handler).
     std::vector<uintptr_t> find_jump_thunks(uintptr_t handler) {
         std::vector<uintptr_t> out{};
-        const auto refs = utility::scan_relative_references(utility::get_executable(), handler, [](uintptr_t ref) {
-            return *(uint8_t*)(ref - 1) == 0xE9;
-        });
 
-        for (const auto ref : refs) {
-            const auto jmp = ref - 1;
-
+        for (const auto jmp : find_branches_to(handler, 0xE9)) {
             for (uintptr_t back = 1; back < MAX_THUNK_SIZE; ++back) {
                 const auto start = jmp - back;
                 const auto before = *(uint8_t*)(start - 1);
