@@ -1797,6 +1797,319 @@ struct FrameState {
 };
 FrameState g_pre_update_frame{}, g_post_update_frame{}, g_gui_draw_frame{}, g_message_frame{};
 
+// ----------------------------------------------------------------------------------------------------------------
+// begin_managed_frame / end_managed_frame (1.17) on a plugin-owned thread (#1910). A thread the game doesn't run holds
+// no engine frame: when no other thread holds one either (the VM's global frame count is 0), the engine destroys an
+// object at its last release at once, while the thread may still allocate from the object's page. The #1910 stress
+// from a plugin's own thread crashed RE4 on master within 17 s, and still did at 38 s with REFramework's callbacks
+// in a frame. The thread here, started once the game runs, checks the API, then makes the Lua suite's engine
+// store/release pair (System.Array.SetValue of a new array into a kept array, then SetValue(null) at that index) on
+// itself: outside a frame (the control: all a plugin thread could do before 1.17) and inside begin/end_managed_frame.
+// As in the Lua suite, a second array in the same page is kept with add_ref, so an immediate release frees nothing
+// else; after the tracked pair the same store/release on a third array there makes two deferred releases (the engine
+// carries them out only from two on). on_present records the results once the thread is done, MANAGED_FRAME_BOUND
+// frames at most.
+// ----------------------------------------------------------------------------------------------------------------
+// The thread context's reference count and local frame depth, its VM, and the VM's global frame count: the fields
+// FrameState reads, the same in every supported game.
+constexpr uintptr_t CONTEXT_REFERENCE_COUNT = 0x78, CONTEXT_LOCAL_FRAME_DEPTH = 0x7C, CONTEXT_VM = 0x58, VM_GLOBAL_FRAME_COUNT = 0x458;
+// An object's reference count (int32) and its slot k in its page (byte; the page starts at object - 16k), as in the
+// Lua suite's engine page tests.
+constexpr uintptr_t OBJECT_REFERENCE_COUNT = 0x8, OBJECT_SLOT = 0xE, PAGE_SLOT_SIZE = 16;
+constexpr int MANAGED_FRAME_BOUND = 1800;
+constexpr DWORD RELEASE_BOUND_MS = 10000;
+
+const char* const MF_EXISTS = "VMContext begin_managed_frame / end_managed_frame exist (1.17)";
+const char* const MF_NESTING = "begin_managed_frame / end_managed_frame on a plugin-owned thread: balanced and nesting-safe";
+const char* const MF_OTHER_CONTEXT = "begin_managed_frame / end_managed_frame refuse another thread's context";
+const char* const MF_SCOPE = "API.hpp ManagedFrame opens a frame for its scope";
+const char* const MF_DEFERRED = "an object the engine releases on a plugin-owned thread inside begin/end_managed_frame stays alive until the frame's end";
+const char* const MF_CONTROL = "an object the engine releases on a plugin-owned thread outside a managed frame is destroyed at once when no thread holds a frame (control)";
+
+std::atomic<bool> g_mf_started{false}, g_mf_done{false};
+std::atomic<REFrameworkVMContextHandle> g_game_context{}; // the game thread's, from on_pre_update
+std::vector<std::pair<Suite*, Result>> g_mf_results{}; // the thread's; read once g_mf_done is set
+
+void mf_record(Suite& suite, const char* name, bool ok, const std::string& detail) {
+    g_mf_results.push_back({&suite, Result{name, ok ? "PASS" : "FAIL", detail}});
+}
+
+void mf_skip(Suite& suite, const char* name, const std::string& why) {
+    g_mf_results.push_back({&suite, Result{name, "SKIP", why}});
+}
+
+struct FrameCounters {
+    int32_t reference_count{}, depth{}, vm_count{};
+    bool read{};
+
+    bool same_thread_state(const FrameCounters& o) const {
+        return read && o.read && reference_count == o.reference_count && depth == o.depth;
+    }
+
+    std::string str() const {
+        return read ? fmt("rc %d depth %d VM %d", reference_count, depth, vm_count) : std::string{"unreadable"};
+    }
+};
+
+FrameCounters read_frame_counters(REFrameworkVMContextHandle ctx) {
+    FrameCounters c{};
+    uintptr_t vm{};
+    const auto p = (uintptr_t)ctx;
+    c.read = copy_guarded(p + CONTEXT_REFERENCE_COUNT, &c.reference_count, sizeof(int32_t)) &&
+        copy_guarded(p + CONTEXT_LOCAL_FRAME_DEPTH, &c.depth, sizeof(int32_t)) && copy_guarded(p + CONTEXT_VM, &vm, sizeof(vm)) &&
+        is_readable(vm + VM_GLOBAL_FRAME_COUNT, sizeof(int32_t)) && copy_guarded(vm + VM_GLOBAL_FRAME_COUNT, &c.vm_count, sizeof(int32_t));
+    return c;
+}
+
+int32_t count_at(uintptr_t addr) {
+    int32_t v{INT32_MIN};
+    copy_guarded(addr + OBJECT_REFERENCE_COUNT, &v, sizeof(v));
+    return v;
+}
+
+uint8_t slot_at(uintptr_t addr) {
+    uint8_t k{};
+    copy_guarded(addr + OBJECT_SLOT, &k, sizeof(k));
+    return k;
+}
+
+uintptr_t page_at(uintptr_t addr) {
+    const auto k = slot_at(addr);
+    return k == 0 ? 0 : addr - PAGE_SLOT_SIZE * k;
+}
+
+// The engine store/release pair on new System.Object[4] arrays in one engine page: a (tracked), keep (held with
+// add_ref, so the page outlives an immediate release) and second (the second release).
+struct EnginePair {
+    API::ManagedObject* a{};
+    API::ManagedObject* keep{};
+    API::ManagedObject* second{};
+    uintptr_t page{};
+    int32_t stored{}, before{}, count{}, after{};
+    FrameCounters at_release{}, after_release{};
+};
+
+// New arrays until one is the first object (k = 4) of a page that is still local (count < 0, and k = 0 for the page
+// itself) and the next one lands in the same page, as new_page_pair in the Lua suite; then keep is held and the layout
+// checked. Returns the reason when that fails (a SKIP: the game's pages can't be recognized).
+std::string new_engine_pair(API::TypeDefinition* object_t, EnginePair& p) {
+    API::ManagedObject* first{};
+    uintptr_t first_page{};
+
+    for (int i = 0; i < 400 && p.a == nullptr; ++i) {
+        const auto arr = API::get()->create_managed_array(object_t, 4);
+        if (arr == nullptr) {
+            return "create_managed_array(System.Object, 4) returned null";
+        }
+        const auto page = page_at((uintptr_t)arr);
+        if (first != nullptr && page == first_page) {
+            p.a = first;
+            p.keep = arr;
+            p.page = page;
+            break;
+        }
+        first = nullptr;
+        if (slot_at((uintptr_t)arr) == 4 && page != 0 && count_at(page) < 0 && slot_at(page) == 0) {
+            first = arr;
+            first_page = page;
+        }
+    }
+
+    if (p.a == nullptr) {
+        return "no new System.Object[4] array started a local engine page in 400 allocations";
+    }
+
+    p.second = API::get()->create_managed_array(object_t, 4);
+    p.keep->add_ref();
+
+    if (count_at(p.page) != 1 || count_at((uintptr_t)p.keep) != 1 || p.second == nullptr || page_at((uintptr_t)p.second) != p.page) {
+        return fmt("engine page layout not recognized: page count %d, kept array count %d, next array in the page %d",
+            count_at(p.page), count_at((uintptr_t)p.keep), p.second != nullptr && page_at((uintptr_t)p.second) == p.page);
+    }
+
+    return {};
+}
+
+// SetValue(a, 0), then before_release(), then SetValue(null, 0) with the counts around it, then the second pair.
+template <typename F>
+std::string engine_store_release(API::Method* set_value, API::ManagedObject* holder, REFrameworkVMContextHandle ctx, EnginePair& p,
+    F before_release) {
+    const auto set = [&](API::ManagedObject* value, uintptr_t index) {
+        return !set_value->invoke(holder, std::vector<void*>{value, (void*)index}).exception_thrown;
+    };
+    if (!set(p.a, 0)) {
+        return "SetValue(array, 0) threw";
+    }
+    p.stored = count_at((uintptr_t)p.a);
+    p.before = count_at(p.page);
+    before_release();
+    p.at_release = read_frame_counters(ctx);
+    if (!set(nullptr, 0)) {
+        return "SetValue(null, 0) threw";
+    }
+    p.after_release = read_frame_counters(ctx);
+    p.count = count_at((uintptr_t)p.a);
+    p.after = count_at(p.page);
+    if (!set(p.second, 1) || !set(nullptr, 1)) {
+        return "the second array's SetValue pair threw";
+    }
+    return {};
+}
+
+DWORD WINAPI managed_frame_thread(LPVOID) {
+    const auto vmc = g_param->sdk->vm_context;
+    const auto& api = API::get();
+    const auto ctx = (REFrameworkVMContextHandle)api->get_vm_context();
+    const bool exists = g_param->version->minor >= 17 && vmc->begin_managed_frame != nullptr && vmc->end_managed_frame != nullptr;
+    mf_record(g_api, MF_EXISTS, exists, fmt("REFramework plugin API %d.%d", g_param->version->major, g_param->version->minor));
+
+    if (!exists || ctx == nullptr) {
+        const auto why = ctx == nullptr ? "get_vm_context() returned null on a plugin-owned thread" : "the functions are missing";
+        for (const auto name : {MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) mf_record(g_api, name, false, why);
+        for (const auto name : {MF_DEFERRED, MF_CONTROL}) mf_record(g_regression, name, false, why);
+        g_mf_done = true;
+        return 0;
+    }
+
+    const auto tdb = api->tdb();
+    const auto object_t = tdb->find_type("System.Object");
+    const auto array_t = tdb->find_type("System.Array");
+    const auto set_value = array_t != nullptr ? array_t->find_method("SetValue(System.Object, System.Int32)") : nullptr;
+    const auto holder = api->create_managed_array(object_t, 2);
+    std::vector<API::ManagedObject*> held{};
+    if (holder != nullptr) {
+        holder->add_ref();
+        held.push_back(holder);
+    }
+
+    // The control, outside any frame: pairs until five were made while no thread held a frame (the VM's global frame
+    // count 0 right before and right after the release), at most 40. Before each release the thread waits up to 50 ms
+    // for a moment the count is 0.
+    if (set_value == nullptr || holder == nullptr) {
+        mf_skip(g_regression, MF_CONTROL, "System.Array.SetValue(System.Object, System.Int32) is not in this game");
+    } else {
+        int decisive{}, immediate{}, tries{};
+        std::string layout_why{}, error{}, last{};
+        for (; tries < 40 && decisive < 5; ++tries) {
+            EnginePair p{};
+            layout_why = new_engine_pair(object_t, p);
+            if (p.keep != nullptr) held.push_back(p.keep);
+            if (!layout_why.empty()) break;
+            error = engine_store_release(set_value, holder, ctx, p, [&] {
+                const auto until = GetTickCount64() + 50;
+                while (read_frame_counters(ctx).vm_count != 0 && GetTickCount64() < until) SwitchToThread();
+            });
+            if (!error.empty()) break;
+            if (p.at_release.vm_count == 0 && p.after_release.vm_count == 0) {
+                ++decisive;
+                immediate += p.count == 0;
+                last = fmt("thread %s at the release; array count right after SetValue(null) %d (0: destroyed at once), page %d -> %d",
+                    p.at_release.str().c_str(), p.count, p.before, p.after);
+            }
+        }
+        if (!error.empty()) {
+            mf_record(g_regression, MF_CONTROL, false, error);
+        } else if (!layout_why.empty() && decisive == 0) {
+            mf_skip(g_regression, MF_CONTROL, layout_why);
+        } else if (decisive == 0) {
+            mf_skip(g_regression, MF_CONTROL, fmt("another thread held an engine frame at each of %d releases", tries));
+        } else {
+            mf_record(g_regression, MF_CONTROL, immediate > 0, fmt("%d of %d releases made while no thread held a frame destroyed "
+                "the array at once (%d tries); last: %s", immediate, decisive, tries, last.c_str()));
+        }
+    }
+
+    // The API: nesting, balance, an end with no begin left, another thread's context.
+    {
+        const auto c0 = read_frame_counters(ctx);
+        const auto r1 = vmc->begin_managed_frame(ctx);
+        const auto c1 = read_frame_counters(ctx);
+        const auto r2 = vmc->begin_managed_frame(ctx);
+        const auto c2 = read_frame_counters(ctx);
+        const auto e2 = vmc->end_managed_frame(ctx);
+        const auto c3 = read_frame_counters(ctx);
+        const auto e1 = vmc->end_managed_frame(ctx);
+        const auto c4 = read_frame_counters(ctx);
+        const auto e0 = vmc->end_managed_frame(ctx);
+        const auto c5 = read_frame_counters(ctx);
+        const bool ok = c0.read && c0.reference_count == 0 && r1 == REFRAMEWORK_ERROR_NONE && r2 == REFRAMEWORK_ERROR_NONE &&
+            e2 == REFRAMEWORK_ERROR_NONE && e1 == REFRAMEWORK_ERROR_NONE && e0 == REFRAMEWORK_ERROR_NO_FRAME &&
+            c1.read && c1.reference_count == 1 && c1.depth == c0.depth + 1 && c1.vm_count >= 1 &&
+            c2.read && c2.reference_count == 2 && c2.depth == c0.depth + 2 &&
+            c3.read && c3.reference_count == 1 && c3.depth == c0.depth + 1 &&
+            c4.same_thread_state(c0) && c5.same_thread_state(c0);
+        mf_record(g_api, MF_NESTING, ok, fmt("results begin %d, begin %d, end %d, end %d, extra end %d; %s -> %s -> %s -> %s -> %s -> %s",
+            r1, r2, e2, e1, e0, c0.str().c_str(), c1.str().c_str(), c2.str().c_str(), c3.str().c_str(), c4.str().c_str(), c5.str().c_str()));
+
+        const auto game = g_game_context.load();
+        const auto g0 = read_frame_counters(ctx);
+        const auto rb = game != nullptr ? vmc->begin_managed_frame(game) : REFRAMEWORK_ERROR_NONE;
+        const auto g1 = read_frame_counters(ctx);
+        const auto re = game != nullptr ? vmc->end_managed_frame(game) : REFRAMEWORK_ERROR_NONE;
+        // A begin with another context counts as none: this thread's own pair still balances.
+        const auto rs = vmc->begin_managed_frame(ctx);
+        const auto rse = vmc->end_managed_frame(ctx);
+        const auto g2 = read_frame_counters(ctx);
+        mf_record(g_api, MF_OTHER_CONTEXT, game != nullptr && game != ctx && rb == REFRAMEWORK_ERROR_WRONG_THREAD &&
+            re == REFRAMEWORK_ERROR_WRONG_THREAD && rs == REFRAMEWORK_ERROR_NONE && rse == REFRAMEWORK_ERROR_NONE &&
+            g1.same_thread_state(g0) && g2.same_thread_state(g0),
+            game == nullptr ? std::string{"no game thread context recorded"} : fmt("begin %d, end %d with the game thread's context; "
+            "then begin %d, end %d with this thread's; %s -> %s -> %s", rb, re, rs, rse, g0.str().c_str(), g1.str().c_str(), g2.str().c_str()));
+
+        const auto s0 = read_frame_counters(ctx);
+        FrameCounters s1{};
+        bool opened{};
+        {
+            API::ManagedFrame frame{};
+            opened = frame.opened();
+            s1 = read_frame_counters(ctx);
+        }
+        const auto s2 = read_frame_counters(ctx);
+        mf_record(g_api, MF_SCOPE, opened && s1.read && s1.reference_count == s0.reference_count + 1 && s1.depth == s0.depth + 1 &&
+            s2.same_thread_state(s0), fmt("opened %d; %s -> %s -> %s", opened, s0.str().c_str(), s1.str().c_str(), s2.str().c_str()));
+    }
+
+    // The pair inside a frame: deferred to the frame's end, then carried out.
+    if (set_value == nullptr || holder == nullptr) {
+        mf_skip(g_regression, MF_DEFERRED, "System.Array.SetValue(System.Object, System.Int32) is not in this game");
+    } else {
+        EnginePair p{};
+        const auto begun = vmc->begin_managed_frame(ctx);
+        const auto in_frame = read_frame_counters(ctx);
+        auto why = new_engine_pair(object_t, p);
+        if (p.keep != nullptr) held.push_back(p.keep);
+        const bool layout = why.empty();
+        if (layout) why = engine_store_release(set_value, holder, ctx, p, [] {});
+        const auto ended = vmc->end_managed_frame(ctx);
+        const auto ended_at = GetTickCount64();
+        int32_t a_count = layout && why.empty() ? count_at((uintptr_t)p.a) : INT32_MIN;
+        while (layout && why.empty() && a_count != 0 && GetTickCount64() - ended_at < RELEASE_BOUND_MS) {
+            Sleep(10);
+            a_count = count_at((uintptr_t)p.a);
+        }
+        const auto waited = GetTickCount64() - ended_at;
+
+        if (!layout) {
+            mf_skip(g_regression, MF_DEFERRED, why);
+        } else {
+            const auto detail = fmt("begin %d, end %d; in the frame %s; array count %d once stored, %d right after SetValue(null) (0: "
+                "destroyed at once), %d %llu ms after the frame's end; page count %d -> %d",
+                begun, ended, in_frame.str().c_str(), p.stored, p.count, a_count, waited, p.before, p.after);
+            mf_record(g_regression, MF_DEFERRED, why.empty() && begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE &&
+                in_frame.read && in_frame.reference_count >= 1 && in_frame.vm_count >= 1 && p.stored == 1 && p.before == 2 &&
+                p.count == 1 && p.after == 2 && a_count == 0, why.empty() ? detail : why + "; " + detail);
+        }
+    }
+
+    // Give the kept arrays back inside a frame, so their releases are deferred too.
+    vmc->begin_managed_frame(ctx);
+    for (const auto obj : held) obj->release();
+    vmc->end_managed_frame(ctx);
+
+    g_mf_done = true;
+    return 0;
+}
+
 bool on_pre_gui_draw(void*, void*) {
     g_gui_draw_frame.sample();
     return true;
@@ -1813,6 +2126,7 @@ bool on_message_frame(void*, unsigned int, unsigned long long, long long) {
 void on_pre_update() {
     ++g_pre_update;
     g_pre_update_frame.sample();
+    g_game_context = g_param->sdk->functions->get_vm_context();
 
     static const HWND game_wnd = [] {
         DXGI_SWAP_CHAIN_DESC desc{};
@@ -1840,6 +2154,8 @@ void on_pre_update() {
     }
 }
 
+bool lua_suites_done();
+
 void on_post_update() {
     ++g_post_update;
     g_post_update_frame.sample();
@@ -1852,6 +2168,13 @@ void on_post_update() {
         api_hook_test();
         api_init_hook_test();
         g_hooks_tested = true;
+    }
+
+    // The managed frame thread, once the Lua suites are done (its frame counts in the VM's global frame count, which
+    // their tests read).
+    if (!g_mf_started && g_stage.load() == Stage::WaitLua && (lua_suites_done() || g_stage_frame > 3000)) {
+        g_mf_started = true;
+        CreateThread(nullptr, 0, managed_frame_thread, nullptr, 0, nullptr);
     }
 }
 
@@ -1888,10 +2211,19 @@ void on_present() {
         break;
 
     case Stage::WaitLua:
-        // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames, and for the game's
-        // first GUI element (MH Wilds draws none for 480 to 540 frames after the scripts load), at most 1800 frames.
+        // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames, for the game's
+        // first GUI element (MH Wilds draws none for 480 to 540 frames after the scripts load), at most 1800 frames, and
+        // for the managed frame thread, at most MANAGED_FRAME_BOUND frames after that.
         if (g_hooks_tested && g_ms_done && (lua_suites_done() || g_stage_frame > 3000) &&
-            (g_gui_draw_frame.samples > 0 || g_stage_frame > 1800)) {
+            (g_gui_draw_frame.samples > 0 || g_stage_frame > 1800) && (g_mf_done || g_stage_frame > 3000 + MANAGED_FRAME_BOUND)) {
+            if (g_mf_done) {
+                for (const auto& [suite, r] : g_mf_results) suite->set(r.name, r.status.c_str(), r.detail);
+            } else {
+                const auto why = fmt("the plugin-owned thread did not finish within %d frames", 3000 + MANAGED_FRAME_BOUND);
+                for (const auto name : {MF_EXISTS, MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) g_api.record(name, false, why);
+                for (const auto name : {MF_DEFERRED, MF_CONTROL}) g_regression.record(name, false, why);
+            }
+
             auto& S = g_api;
             // Late, not in api_runtime_tests: by now the game has created most of its managed singletons, which is
             // when a fixed-size buffer in the wrapper runs out.

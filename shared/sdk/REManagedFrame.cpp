@@ -1105,6 +1105,58 @@ namespace sdk {
         }
     }
 
+    namespace {
+    // The frames begin_managed_frame opened on this thread, latest last; nullptr for a begin that opened none. A thread
+    // that exits with any left keeps them open for good: the VM's global frame count then never reaches 0 again, so the
+    // engine never carries out the deferred releases of any thread. Nothing can end them at the thread's exit (the
+    // engine's End there runs under the loader lock); they are logged.
+    struct BegunFrames {
+        std::vector<sdk::VMContext*> frames{};
+
+        ~BegunFrames() {
+            if (frames.empty()) {
+                return;
+            }
+
+            const auto open = std::ranges::count_if(frames, [](auto context) { return context != nullptr; });
+            spdlog::error("[ManagedFrame] Thread {} exits with {} begin_managed_frame call(s) never ended, {} of them holding an engine frame. "
+                "Such a frame stays open for good: the VM's global frame count no longer reaches 0, so the engine never carries out the "
+                "deferred releases of any thread.", GetCurrentThreadId(), frames.size(), open);
+        }
+    };
+
+    thread_local BegunFrames t_begun_frames{};
+    }
+
+    sdk::VMContext::ManagedFrameResult sdk::VMContext::begin_managed_frame() {
+        if (this != sdk::get_thread_context()) {
+            return ManagedFrameResult::OtherThread;
+        }
+
+        const auto context = open_managed_frame();
+        t_begun_frames.frames.push_back(context);
+        return context != nullptr ? ManagedFrameResult::Opened : ManagedFrameResult::NotAvailable;
+    }
+
+    sdk::VMContext::ManagedFrameResult sdk::VMContext::end_managed_frame() {
+        if (this != sdk::get_thread_context()) {
+            return ManagedFrameResult::OtherThread;
+        }
+
+        if (t_begun_frames.frames.empty()) {
+            return ManagedFrameResult::NoBegin;
+        }
+
+        const auto context = t_begun_frames.frames.back();
+        t_begun_frames.frames.pop_back();
+
+        if (context != nullptr) {
+            close_managed_frame(context);
+        }
+
+        return ManagedFrameResult::Ended;
+    }
+
     int32_t* sdk::VMContext::local_frame_depth() {
         const auto state = s_frame.state.load();
 

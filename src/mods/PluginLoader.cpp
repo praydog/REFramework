@@ -568,12 +568,36 @@ REFrameworkTypeInfo g_type_info_data {
 
 #define VMCONTEXT(var) ((sdk::VMContext*)var)
 
+REFrameworkResult to_plugin_result(sdk::VMContext::ManagedFrameResult result) {
+    using R = sdk::VMContext::ManagedFrameResult;
+
+    switch (result) {
+    case R::Opened:
+    case R::Ended:
+        return REFRAMEWORK_ERROR_NONE;
+    case R::NotAvailable:
+        return REFRAMEWORK_ERROR_NOT_AVAILABLE;
+    case R::OtherThread:
+        return REFRAMEWORK_ERROR_WRONG_THREAD;
+    case R::NoBegin:
+        return REFRAMEWORK_ERROR_NO_FRAME;
+    }
+
+    return REFRAMEWORK_ERROR_UNKNOWN;
+}
+
 REFrameworkVMContext g_vm_context_data {
     // has exception
     [](REFrameworkVMContextHandle ctx) { return VMCONTEXT(ctx)->unkPtr->unkPtr != nullptr; },
     [](REFrameworkVMContextHandle ctx) { VMCONTEXT(ctx)->unhandled_exception(); },
     [](REFrameworkVMContextHandle ctx) { VMCONTEXT(ctx)->local_frame_gc(); },
     [](REFrameworkVMContextHandle ctx, int32_t old) { VMCONTEXT(ctx)->cleanup_after_exception(old); },
+    [](REFrameworkVMContextHandle ctx) -> REFrameworkResult {
+        return to_plugin_result(VMCONTEXT(ctx)->begin_managed_frame());
+    },
+    [](REFrameworkVMContextHandle ctx) -> REFrameworkResult {
+        return to_plugin_result(VMCONTEXT(ctx)->end_managed_frame());
+    },
 };
 
 #define REFLMETHOD(var) ((::FunctionDescriptor*)var)

@@ -101,6 +101,22 @@ public:
     // is not known.
     int32_t* local_frame_depth();
 
+    // What begin_managed_frame and end_managed_frame did.
+    enum class ManagedFrameResult {
+        Opened,       // begin: a frame was opened
+        Ended,        // end: the thread's latest begin was ended (its frame closed, if it opened one)
+        NotAvailable, // begin: the frame is not available in this game (logged); the matching end ends nothing
+        OtherThread,  // this is not the calling thread's context: nothing was done
+        NoBegin,      // end: the thread has no begin left to end: nothing was done
+    };
+
+    // The managed frame (ScopedManagedFrame below) as a begin/end pair, for a unit of work on a thread the engine does
+    // not run (plugin API 1.17). Per thread and nesting-safe: each end ends what the thread's latest begin opened.
+    // this must be the calling thread's context. A thread that exits with begins left is logged: its frames stay open
+    // for good.
+    ManagedFrameResult begin_managed_frame();
+    ManagedFrameResult end_managed_frame();
+
     class Exception : public std::exception {
     public:
         const char* what() const override {

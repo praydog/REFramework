@@ -7,7 +7,7 @@
 #endif
 
 #define REFRAMEWORK_PLUGIN_VERSION_MAJOR 1
-#define REFRAMEWORK_PLUGIN_VERSION_MINOR 16
+#define REFRAMEWORK_PLUGIN_VERSION_MINOR 17
 #define REFRAMEWORK_PLUGIN_VERSION_PATCH 0
 
 #define REFRAMEWORK_RENDERER_D3D11 0
@@ -18,6 +18,9 @@
 #define REFRAMEWORK_ERROR_OUT_TOO_SMALL 1
 #define REFRAMEWORK_ERROR_EXCEPTION 2
 #define REFRAMEWORK_ERROR_IN_ARGS_SIZE_MISMATCH 3
+#define REFRAMEWORK_ERROR_NOT_AVAILABLE 4 /* since 1.17: the function is not available in this game (REFramework logs why) */
+#define REFRAMEWORK_ERROR_WRONG_THREAD 5 /* since 1.17: the handle belongs to another thread than the calling one */
+#define REFRAMEWORK_ERROR_NO_FRAME 6 /* since 1.17: end_managed_frame with no begin_managed_frame left on the calling thread */
 
 #define REFRAMEWORK_HOOK_CALL_ORIGINAL 0
 #define REFRAMEWORK_HOOK_SKIP_ORIGINAL 1
@@ -356,6 +359,27 @@ typedef struct {
     void (*unhandled_exception)(REFrameworkVMContextHandle);
     void (*local_frame_gc)(REFrameworkVMContextHandle);
     void (*cleanup_after_exception)(REFrameworkVMContextHandle, int old_reference_count);
+
+    /* since 1.17: an engine managed frame around a unit of work on a thread the game does not run (a plugin's own thread). */
+    /* Calls into the game made outside an engine frame make the engine destroy an object at its last release at once, */
+    /* while the thread may still allocate from the object's page (a use-after-free, issue #1910), and the objects they */
+    /* create stay until the thread calls local_frame_gc. Inside a frame the engine defers last releases to the frame's end, */
+    /* as on its own threads. */
+    /* REFramework's callbacks already run inside one; a plugin's own thread needs these. */
+    /* begin_managed_frame(ctx) opens a frame on the calling thread as the engine's own native->managed transitions do; */
+    /* end_managed_frame(ctx) ends it. When the thread's last frame ends, the objects created inside that nothing holds */
+    /* (no add_ref) are destroyed and the deferred releases are carried out: add_ref what must outlive the frame. */
+    /* Frames nest; each end ends the frame of the thread's latest begin. Call end once for every begin, on the same thread, */
+    /* whatever begin returned, and before the thread exits: a frame left open keeps the engine's deferred releases from */
+    /* ever being carried out (REFramework logs a thread that exits with begins left). ctx is the calling thread's context: */
+    /* get_vm_context() on that thread (it creates one for a thread that has none). */
+    /* begin returns REFRAMEWORK_ERROR_NONE when it opened a frame; REFRAMEWORK_ERROR_NOT_AVAILABLE when the frame is not */
+    /* available in this game (REFramework logs why; it still counts as a begin, whose end then ends nothing); */
+    /* REFRAMEWORK_ERROR_WRONG_THREAD when ctx is not the calling thread's context (no begin at all). end returns */
+    /* REFRAMEWORK_ERROR_NONE when it matched a begin; REFRAMEWORK_ERROR_NO_FRAME when the thread has no begin left to end; */
+    /* REFRAMEWORK_ERROR_WRONG_THREAD when ctx is not the calling thread's context. Both do nothing in the error cases. */
+    REFrameworkResult (*begin_managed_frame)(REFrameworkVMContextHandle);
+    REFrameworkResult (*end_managed_frame)(REFrameworkVMContextHandle);
 } REFrameworkVMContext;
 
 /* NOT a TDB method */
