@@ -34,6 +34,44 @@ REFrameworkNET::API::~API()
     Console::WriteLine("REFrameworkNET.API Destructor called.");
 }
 
+REFrameworkNET::ManagedFrame::ManagedFrame() {
+    const auto context = API::GetNativeImplementation()->get_vm_context();
+    m_context = *context;
+    m_thread_id = System::Threading::Thread::CurrentThread->ManagedThreadId;
+    m_opened = context->begin_managed_frame();
+    m_ended = false;
+}
+
+REFrameworkNET::ManagedFrame::~ManagedFrame() {
+    if (m_ended) {
+        return;
+    }
+
+    // The context is the creating thread's: on any other thread the end is refused, and that thread's frame stays open.
+    const auto result = API::GetNativeImplementation()->sdk()->vm_context->end_managed_frame(m_context);
+
+    if (result == REFRAMEWORK_ERROR_WRONG_THREAD) {
+        throw gcnew System::InvalidOperationException(System::String::Format("ManagedFrame created on thread {0} disposed on thread {1}: "
+            "refused, the frame stays open on thread {0}. Dispose it on the thread that created it.", m_thread_id,
+            System::Threading::Thread::CurrentThread->ManagedThreadId));
+    }
+
+    m_ended = true;
+
+    if (result != REFRAMEWORK_ERROR_NONE) {
+        API::LogError(System::String::Format("ManagedFrame disposed on thread {0} found no begin_managed_frame left to end (result {1}).",
+            m_thread_id, result));
+    }
+}
+
+REFrameworkNET::ManagedFrame::!ManagedFrame() {
+    // The finalizer thread can't end another thread's frame: it can only make the leak visible.
+    if (!m_ended) {
+        API::LogError(System::String::Format("ManagedFrame created on thread {0} was never disposed: its engine frame stays open on that "
+            "thread, and the engine's deferred releases wait for it. Use it with using.", m_thread_id));
+    }
+}
+
 
 reframework::API* REFrameworkNET::API::GetNativeImplementation() {
     if (s_api == nullptr) {
