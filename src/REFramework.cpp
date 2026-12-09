@@ -578,6 +578,16 @@ REFramework::REFramework(HMODULE reframework_module)
 
         // Seen in SF6
         IntegrityCheckBypass::remove_stack_destroyer();
+
+        // The engine functions REFramework's managed frame needs (#1910) are found by static analysis and emulation of
+        // the game's code, up to 2 s: done here, while the game is frozen, where the VM already exists. Otherwise the
+        // game data thread does it on first use, while the game runs.
+        try {
+            spdlog::info("[REFramework] Managed frame functions resolved while the game is frozen: {}", sdk::VMContext::resolve_while_frozen());
+        } catch (...) {
+            spdlog::error("[REFramework] Resolving the managed frame functions while the game is frozen threw");
+        }
+
         pristine_syscalls.restore();
         suspender.resume();
     }

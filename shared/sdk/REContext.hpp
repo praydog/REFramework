@@ -101,6 +101,12 @@ public:
     // is not known.
     int32_t* local_frame_depth();
 
+    // Resolves the engine functions this class calls now, instead of on first use: the managed frame's resolution
+    // (#1910) is up to 2 s of static analysis and emulation of the game's code, best done while the game is frozen.
+    // Needs the VM: without it, resolves nothing and returns false (first use resolves, as before). Returns whether the
+    // managed frame was resolved: false also when its resolution failed (logged as NOT AVAILABLE).
+    static bool resolve_while_frozen();
+
     // What begin_managed_frame and end_managed_frame did.
     enum class ManagedFrameResult {
         Opened,       // begin: a frame was opened
@@ -190,7 +196,7 @@ private:
         ContextFunction full_cleanup{};
     };
 
-    void update_pointers();
+    static void update_pointers();
     static void resolve_managed_frame(const ExistingFunctions& existing);
 
     // The enter and leave of ScopedManagedFrame: open returns the context it opened a frame on, or nullptr.

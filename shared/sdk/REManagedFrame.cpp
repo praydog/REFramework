@@ -1166,4 +1166,15 @@ namespace sdk {
 
         return &frame_field(this, s_frame.local_frame_depth_offset);
     }
+
+    bool sdk::VMContext::resolve_while_frozen() {
+        if (VM::get() == nullptr) {
+            return false;
+        }
+
+        update_pointers();
+
+        const auto state = s_frame.state.load();
+        return state == FrameState::Resolved || state == FrameState::Validated;
+    }
 }
