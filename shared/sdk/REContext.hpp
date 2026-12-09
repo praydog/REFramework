@@ -70,6 +70,8 @@ public:
     static ::REManagedObject* create_single(float value); // System.Single
     static ::REManagedObject* create_double(double value); // System.Double
 
+    friend class VMContext; // resolve_managed_frame starts from the GetThreadContext function
+
 private:
     using ThreadContextFn = REThreadContext* (*)(VM*, int32_t);
     static void update_pointers();
@@ -127,7 +129,41 @@ public:
         int32_t m_prev_reference_count{};
     };
 
+    // The engine's native->managed transition around REFramework's own callback dispatches (#1910), entered and left
+    // exactly as the engine's transitions do: BeginGlobalFrame when the thread holds no frame, the reference count
+    // and the local frame depth up; on leave UnhandledException when one is pending, LocalFrameGC and EndGlobalFrame
+    // when the last frame closes. While it is open the engine defers last releases to EndGlobalFrame instead of
+    // destroying objects (and their local pages) at once. Opens nothing where the functions and offsets it needs
+    // were not resolved and validated (resolve_managed_frame, validate_managed_frame); that is logged.
+    class ScopedManagedFrame {
+    public:
+        ScopedManagedFrame();
+        ~ScopedManagedFrame();
+
+        ScopedManagedFrame(const ScopedManagedFrame&) = delete;
+        ScopedManagedFrame& operator=(const ScopedManagedFrame&) = delete;
+
+    private:
+        VMContext* m_context{};
+    };
+
 private:
+    using ContextFunction = void* (*)(::REThreadContext*);
+
+    // The functions update_pointers found (nullptr where it found none), which resolve_managed_frame checks its own
+    // results against.
+    struct ExistingFunctions {
+        ContextFunction unhandled_exception{};
+        ContextFunction local_frame_gc{};
+        ContextFunction end_global_frame{};
+        ContextFunction full_cleanup{};
+    };
+
     void update_pointers();
+    static void resolve_managed_frame(const ExistingFunctions& existing);
+
+    // The enter and leave of ScopedManagedFrame: open returns the context it opened a frame on, or nullptr.
+    static VMContext* open_managed_frame();
+    static void close_managed_frame(VMContext* context);
 };
 }

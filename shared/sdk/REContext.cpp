@@ -493,6 +493,13 @@ namespace sdk {
             s_fully_updated_vm_context_pointers = true;
         }};
 
+        // Runs when this function returns, after the functions below are located: the managed frame (#1910), which
+        // is checked against them.
+        utility::ScopeGuard managed_frame_sg{[] {
+            resolve_managed_frame({s_context_unhandled_exception_fn, s_context_local_frame_gc_fn, s_context_end_global_frame_fn,
+                s_context_full_cleanup_fn});
+        }};
+
         spdlog::info("[VMContext] Locating funcs");
         
         // Version 1
