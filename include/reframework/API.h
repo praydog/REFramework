@@ -371,7 +371,8 @@ typedef struct {
     /* (no add_ref) are destroyed and the deferred releases are carried out: add_ref what must outlive the frame. */
     /* Frames nest; each end ends the frame of the thread's latest begin. Call end once for every begin, on the same thread, */
     /* whatever begin returned, and before the thread exits: a frame left open keeps the engine's deferred releases from */
-    /* ever being carried out (REFramework logs a thread that exits with begins left). ctx is the calling thread's context: */
+    /* ever being carried out (REFramework logs a thread that exits with begins left, and, once per thread, a callback that */
+    /* returns with a begin it made still open). ctx is the calling thread's context: */
     /* get_vm_context() on that thread (it creates one for a thread that has none). */
     /* When the game shuts down (its first Terminate* / Finalize* application entry), REFramework opens no more frames and */
     /* waits up to 1 s for the open ones to end: a frame open during the teardown makes the engine destroy the teardown's */

@@ -180,6 +180,7 @@ public:
     // when the last frame closes. While it is open the engine defers last releases to EndGlobalFrame instead of
     // destroying objects (and their local pages) at once. Opens nothing where the functions and offsets it needs
     // were not resolved and validated (resolve_managed_frame, validate_managed_frame); that is logged.
+    // Its end also logs (once per thread) a begin_managed_frame the dispatch made and left open.
     class ScopedManagedFrame {
     public:
         ScopedManagedFrame();
@@ -190,6 +191,7 @@ public:
 
     private:
         VMContext* m_context{};
+        size_t m_begun_frames{}; // the thread's begin_managed_frame calls not yet ended, when the scope opened
     };
 
 private:

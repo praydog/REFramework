@@ -1303,17 +1303,6 @@ namespace sdk {
         --s_open_frames;
     }
 
-    sdk::VMContext::ScopedManagedFrame::ScopedManagedFrame()
-        : m_context{open_managed_frame()}
-    {
-    }
-
-    sdk::VMContext::ScopedManagedFrame::~ScopedManagedFrame() {
-        if (m_context != nullptr) {
-            close_managed_frame(m_context);
-        }
-    }
-
     void sdk::VMContext::begin_shutdown(std::string_view entry) {
         if (s_shutting_down.exchange(true)) {
             return;
@@ -1346,20 +1335,53 @@ namespace sdk {
     // engine's End there runs under the loader lock); they are logged.
     struct BegunFrames {
         std::vector<sdk::VMContext*> frames{};
+        bool reported_left_open{};
 
         ~BegunFrames() {
             if (frames.empty()) {
                 return;
             }
 
-            const auto open = std::ranges::count_if(frames, [](auto context) { return context != nullptr; });
             spdlog::error("[ManagedFrame] Thread {} exits with {} begin_managed_frame call(s) never ended, {} of them holding an engine frame. "
                 "Such a frame stays open for good: the VM's global frame count no longer reaches 0, so the engine never carries out the "
-                "deferred releases of any thread.", GetCurrentThreadId(), frames.size(), open);
+                "deferred releases of any thread.", GetCurrentThreadId(), frames.size(), holding());
+        }
+
+        size_t holding() const {
+            return std::ranges::count_if(frames, [](auto context) { return context != nullptr; });
+        }
+
+        // A thread that keeps running logs nothing at its exit: the end of a REFramework dispatch (callbacks, hooks it
+        // calls) is where a begin a callback left open shows. Once per thread, not every frame.
+        void check_left_open(size_t at_scope_open) {
+            if (frames.size() <= at_scope_open || reported_left_open) {
+                return;
+            }
+
+            reported_left_open = true;
+            spdlog::error("[ManagedFrame] Thread {} left {} begin_managed_frame call(s) open at the end of a REFramework callback dispatch, {} of "
+                "them holding an engine frame ({} not ended on this thread in all). Until each is ended on this thread, the VM's global frame "
+                "count does not reach 0, so the engine carries out no thread's deferred releases. Logged once per thread.",
+                GetCurrentThreadId(), frames.size() - at_scope_open, std::ranges::count_if(frames.begin() + at_scope_open, frames.end(),
+                    [](auto context) { return context != nullptr; }), frames.size());
         }
     };
 
     thread_local BegunFrames t_begun_frames{};
+    }
+
+    sdk::VMContext::ScopedManagedFrame::ScopedManagedFrame()
+        : m_context{open_managed_frame()},
+        m_begun_frames{t_begun_frames.frames.size()}
+    {
+    }
+
+    sdk::VMContext::ScopedManagedFrame::~ScopedManagedFrame() {
+        t_begun_frames.check_left_open(m_begun_frames);
+
+        if (m_context != nullptr) {
+            close_managed_frame(m_context);
+        }
     }
 
     sdk::VMContext::ManagedFrameResult sdk::VMContext::begin_managed_frame() {
