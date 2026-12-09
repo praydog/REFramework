@@ -1104,4 +1104,14 @@ namespace sdk {
             close_managed_frame(m_context);
         }
     }
+
+    int32_t* sdk::VMContext::local_frame_depth() {
+        const auto state = s_frame.state.load();
+
+        if (state != FrameState::Resolved && state != FrameState::Validated) {
+            return nullptr;
+        }
+
+        return &frame_field(this, s_frame.local_frame_depth_offset);
+    }
 }

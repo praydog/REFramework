@@ -604,12 +604,18 @@ namespace sdk {
         return s_context_end_global_frame_fn(this);
     }
 
-    void sdk::VMContext::cleanup_after_exception(int32_t old_reference_count) {
+    void sdk::VMContext::cleanup_after_exception(int32_t old_reference_count, std::optional<int32_t> old_local_frame_depth) {
         auto& reference_count = this->referenceCount;
         auto count_delta = reference_count - old_reference_count;
 
         spdlog::error("{}", reference_count);
         if (count_delta >= 1) {
+            // The transition the call faulted in also raised the local frame depth; its leave never ran. Neither the
+            // engine's full cleanup nor the leave below lowers it (measured in all 20 games, #1910).
+            if (const auto depth = local_frame_depth(); depth != nullptr && old_local_frame_depth.has_value()) {
+                *depth = *old_local_frame_depth;
+            }
+
             if (s_context_full_cleanup_fn != nullptr) {
                 s_context_full_cleanup_fn(this);
                 return;
@@ -665,7 +671,7 @@ namespace sdk {
             }
         } catch(sdk::VMContext::Exception&) {
             spdlog::error("Exception thrown in call to {}", function_name.data());
-            context->cleanup_after_exception(scoped_translator.get_prev_reference_count());
+            context->cleanup_after_exception(scoped_translator.get_prev_reference_count(), scoped_translator.get_prev_local_frame_depth());
 
             throw std::runtime_error("Exception thrown in call to " + std::string(function_name.data()));
         }

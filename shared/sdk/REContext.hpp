@@ -17,6 +17,7 @@ InvokeMethod* get_invoke_table();
 
 #include <cstdint>
 #include <string_view>
+#include <optional>
 #include <functional>
 #include <exception>
 
@@ -91,8 +92,14 @@ public:
     void* local_frame_gc();
     void* end_global_frame();
 
-    void cleanup_after_exception(int32_t old_reference_count);
+    // old_local_frame_depth: the local frame depth before the call (ScopedTranslator), put back when the call left a
+    // transition open; none where the depth's offset is not known.
+    void cleanup_after_exception(int32_t old_reference_count, std::optional<int32_t> old_local_frame_depth = std::nullopt);
     static void safe_wrap(std::string_view function_name, std::function<void()> func);
+
+    // The local frame depth the engine's transitions count (resolved with the managed frame, #1910); nullptr where it
+    // is not known.
+    int32_t* local_frame_depth();
 
     class Exception : public std::exception {
     public:
@@ -108,6 +115,9 @@ public:
             m_prev_reference_count{context->referenceCount},
             m_old_translator{_set_se_translator(ScopedTranslator::translator)}
         {
+            if (const auto depth = context->local_frame_depth(); depth != nullptr) {
+                m_prev_local_frame_depth = *depth;
+            }
         }
         ~ScopedTranslator() {
             _set_se_translator(m_old_translator);
@@ -115,6 +125,10 @@ public:
 
         auto get_prev_reference_count() const {
             return m_prev_reference_count;
+        }
+
+        auto get_prev_local_frame_depth() const {
+            return m_prev_local_frame_depth;
         }
 
         auto get_context() const {
@@ -127,6 +141,7 @@ public:
         const ::_se_translator_function m_old_translator;
         VMContext* m_context{};
         int32_t m_prev_reference_count{};
+        std::optional<int32_t> m_prev_local_frame_depth{};
     };
 
     // The engine's native->managed transition around REFramework's own callback dispatches (#1910), entered and left
