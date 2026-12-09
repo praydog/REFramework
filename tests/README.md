@@ -165,6 +165,13 @@ The regression suites are meant to fail on such builds, and they do so safely wh
 - The Lua regression test for `require` inside a coroutine corrupts memory without the fix: the game crashes, or
   `require` raises "C stack overflow". It is a `last_frame_test` that runs after every other test, with its result
   pre-recorded as FAIL.
+- The plugin regression test for the managed frame at the game's teardown runs in the game's `TerminateScene` entry,
+  so only while the runner closes the game. It is pre-recorded as FAIL with a detail starting `at shutdown:`, which
+  the runner does not wait for, and the runner reads the results after the game exited. The callback only makes its
+  calls and records them (well under a millisecond); a worker thread counts the log lines and replaces the result.
+  Holding the game thread there for ~20 ms let RE4 present again after its close's device reset and end in its
+  'Fatal D3D error (22)'. A game that exits without running `TerminateScene` (killed at close), or ends before the
+  worker is done, leaves it FAIL.
 
 ## Other tools
 

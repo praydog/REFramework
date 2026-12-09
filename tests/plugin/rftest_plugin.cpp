@@ -14,6 +14,9 @@
 // state calling on its own thread while the main state calls) and the three swap chain tests (swap chains the plugin
 // creates for a window of its own and for the game's window; the second and third deadlock the game without the fix)
 // run after them, in that order, and are pre-recorded with them.
+// The managed frame test at the game's teardown runs in the game's TerminateScene entry, while the runner closes the
+// game: it is pre-recorded as FAIL ("at shutdown:", which the runner does not wait for); the callback only records what
+// it sees, and a worker thread replaces the result.
 //
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
@@ -58,12 +61,13 @@ struct Suite {
         set(test, ok ? "PASS" : "FAIL", detail);
     }
 
-    // Replaces an earlier entry only if it was pre-recorded as pending (the deadlock tests record their FAIL first);
-    // any other repeat of a name is a FAIL of its own, so a PASS can never hide a FAIL.
+    // Replaces an earlier entry only if it was pre-recorded as pending (the deadlock tests record their FAIL first) or
+    // as "at shutdown:" (a test that can only run at the game's exit; the runner does not wait for it, and reads the
+    // results after the exit); any other repeat of a name is a FAIL of its own, so a PASS can never hide a FAIL.
     void set(const std::string& test, const char* status, const std::string& detail) {
         for (auto& r : results) {
             if (r.name == test) {
-                if (r.detail.rfind("pending:", 0) == 0) {
+                if (r.detail.rfind("pending:", 0) == 0 || r.detail.rfind("at shutdown:", 0) == 0) {
                     r.status = status;
                     r.detail = detail;
                     log(r);
@@ -1861,13 +1865,21 @@ struct FrameCounters {
     }
 };
 
+// The VM's page is checked once: in the game's teardown (the MF_SHUTDOWN callback in TerminateScene) a call of this
+// function took ~2 ms in RE4 with the VirtualQuery in is_readable, and microseconds without it.
+std::atomic<uintptr_t> g_readable_vm{};
+
 FrameCounters read_frame_counters(REFrameworkVMContextHandle ctx) {
     FrameCounters c{};
     uintptr_t vm{};
     const auto p = (uintptr_t)ctx;
     c.read = copy_guarded(p + CONTEXT_REFERENCE_COUNT, &c.reference_count, sizeof(int32_t)) &&
         copy_guarded(p + CONTEXT_LOCAL_FRAME_DEPTH, &c.depth, sizeof(int32_t)) && copy_guarded(p + CONTEXT_VM, &vm, sizeof(vm)) &&
-        is_readable(vm + VM_GLOBAL_FRAME_COUNT, sizeof(int32_t)) && copy_guarded(vm + VM_GLOBAL_FRAME_COUNT, &c.vm_count, sizeof(int32_t));
+        (vm == g_readable_vm.load() || is_readable(vm + VM_GLOBAL_FRAME_COUNT, sizeof(int32_t))) &&
+        copy_guarded(vm + VM_GLOBAL_FRAME_COUNT, &c.vm_count, sizeof(int32_t));
+    if (c.read) {
+        g_readable_vm = vm;
+    }
     return c;
 }
 
@@ -2214,6 +2226,107 @@ bool on_message_frame(void*, unsigned int, unsigned long long, long long) {
     return true;
 }
 
+// The lines of REFramework's log that contain needle, or -1 when it can't be read. The log is re2_framework_log.txt in
+// the game folder, or in %APPDATA%\REFramework\<executable name> where REFramework can't write the game folder;
+// REFramework flushes it at every line.
+int count_log_lines(const std::string& needle, std::filesystem::path& path) {
+    std::vector<std::filesystem::path> candidates{game_dir() / "re2_framework_log.txt"};
+    wchar_t exe[MAX_PATH]{}, appdata[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (const auto n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH); n > 0 && n < MAX_PATH) {
+        candidates.push_back(std::filesystem::path{appdata} / "REFramework" / std::filesystem::path{exe}.stem() / "re2_framework_log.txt");
+    }
+    for (const auto& candidate : candidates) {
+        std::ifstream f{candidate};
+        if (!f) {
+            continue;
+        }
+        path = candidate;
+        int count{};
+        for (std::string line; std::getline(f, line);) {
+            count += line.find(needle) != std::string::npos;
+        }
+        return count;
+    }
+    return -1;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// The game's teardown (#1910). A frame a plugin thread held while the game's teardown entries released objects made
+// the engine defer those releases to FinalizeVM, which destroyed them after the systems they use were gone (Kunitsu-Gami
+// crashed at exit). From the first Terminate* / Finalize* application entry REFramework opens no frame: begin returns
+// NOT_AVAILABLE. TerminateScene is the first teardown entry in every supported game, and REFramework's trigger runs
+// before the entry's pre callbacks. The test can only run at the game's exit, after the runner has every other result:
+// it is pre-recorded as a FAIL ("at shutdown:") that the result replaces, so a game that exits without running the
+// entry leaves it red. The runner reads the results once the game has exited.
+// The callback only makes the calls and records what it sees; a worker thread counts the log lines and writes the
+// result. Holding the game thread in TerminateScene for ~20 ms let RE4 present again after its close's device reset,
+// and the game's Present then failed (Fatal D3D error 22). The exit can't do the work: REFramework turns the process's
+// exit into TerminateProcess, so no DLL detach or atexit handler of the plugin runs. A game that ends before the worker
+// is done leaves the pre-recorded FAIL.
+// ----------------------------------------------------------------------------------------------------------------
+const char* const MF_SHUTDOWN = "from the game's first teardown entry (TerminateScene) begin_managed_frame refuses with NOT_AVAILABLE and opens no frame";
+
+struct ShutdownSeen {
+    bool missing{}; // begin_managed_frame / end_managed_frame are missing
+    DWORD thread{};
+    int begun{}, ended{}, extra{};
+    FrameCounters before{}, in_frame{}, after{};
+    double callback_ms{};
+};
+ShutdownSeen g_shutdown_seen{};
+HANDLE g_shutdown_seen_event{}; // set once the callback has filled g_shutdown_seen
+
+DWORD WINAPI shutdown_result_thread(LPVOID) {
+    WaitForSingleObject(g_shutdown_seen_event, INFINITE);
+    const auto& s = g_shutdown_seen;
+    if (s.missing) {
+        g_regression.set(MF_SHUTDOWN, "FAIL", "begin_managed_frame / end_managed_frame are missing");
+        g_regression.write();
+        return 0;
+    }
+
+    std::filesystem::path log{};
+    const auto lines = count_log_lines("[ManagedFrame] The game shuts down (TerminateScene)", log);
+    const auto ok = s.begun == REFRAMEWORK_ERROR_NOT_AVAILABLE && s.ended == REFRAMEWORK_ERROR_NONE && s.extra == REFRAMEWORK_ERROR_NO_FRAME &&
+        s.in_frame.same_thread_state(s.before) && s.after.same_thread_state(s.before) && lines == 1;
+    g_regression.set(MF_SHUTDOWN, ok ? "PASS" : "FAIL", fmt("game thread %lu: begin %d (want %d NOT_AVAILABLE), end %d, extra end %d (want %d); "
+        "%s before, %s after the begin, %s after the ends; log lines for the trigger at TerminateScene: %d (want 1; %s); callback %.3f ms",
+        s.thread, s.begun, REFRAMEWORK_ERROR_NOT_AVAILABLE, s.ended, s.extra, REFRAMEWORK_ERROR_NO_FRAME, s.before.str().c_str(),
+        s.in_frame.str().c_str(), s.after.str().c_str(), lines, lines < 0 ? "no log found" : log.string().c_str(), s.callback_ms));
+    g_regression.write();
+    return 0;
+}
+
+void on_pre_terminate_scene() {
+    LARGE_INTEGER t0{}, t1{}, freq{};
+    QueryPerformanceCounter(&t0);
+    static bool ran{};
+    if (ran) {
+        return;
+    }
+    ran = true;
+
+    auto& s = g_shutdown_seen;
+    s.thread = GetCurrentThreadId();
+    const auto vmc = g_param->sdk->vm_context;
+    if (vmc->begin_managed_frame == nullptr || vmc->end_managed_frame == nullptr) {
+        s.missing = true;
+    } else {
+        const auto ctx = (REFrameworkVMContextHandle)g_param->sdk->functions->get_vm_context();
+        s.before = read_frame_counters(ctx);
+        s.begun = vmc->begin_managed_frame(ctx);
+        s.in_frame = read_frame_counters(ctx);
+        s.ended = vmc->end_managed_frame(ctx); // a refused begin still counts as one: its end ends nothing
+        s.extra = vmc->end_managed_frame(ctx);
+        s.after = read_frame_counters(ctx);
+    }
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&freq);
+    s.callback_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    SetEvent(g_shutdown_seen_event);
+}
+
 void on_pre_update() {
     ++g_pre_update;
     g_pre_update_frame.sample();
@@ -2351,6 +2464,8 @@ void on_present() {
             g_regression.set(SWAPCHAIN_LOCK_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(MF_EXCEPTION, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(MF_SHUTDOWN, "FAIL", "at shutdown: not run (the game exited without running its TerminateScene entry, "
+                "REFramework did not call on_pre_application_entry(TerminateScene), or the game ended before the result was written)");
             g_regression.write();
             g_mf_exception_go = true;
 
@@ -2465,5 +2580,12 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
     g_reset_cb_registered = f->on_device_reset(on_device_reset_counted);
     f->on_pre_gui_draw_element((REFOnPreGuiDrawElementCb)on_pre_gui_draw);
     f->on_message(on_message_frame);
+    g_shutdown_seen_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (const auto t = CreateThread(nullptr, 0, shutdown_result_thread, nullptr, 0, nullptr)) {
+        CloseHandle(t);
+    }
+    if (!f->on_pre_application_entry("TerminateScene", on_pre_terminate_scene)) {
+        g_regression.record(MF_SHUTDOWN, false, "on_pre_application_entry(TerminateScene) returned false");
+    }
     return true;
 }

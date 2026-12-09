@@ -44,7 +44,7 @@ A later audit of this suite against these rules found more of the same kind, all
 hook tests that SKIPped when their own call wasn't seen (now FAIL), a Guid test that checked only the string's
 length (it passed on `master` while `master` printed garbage; it now checks the exact string), an assertion that
 accepted a float return as "a float or a double" (it now asserts the double invoke() really returns), and results
-that a second record with the same name could overwrite (only a pending entry can be replaced now).
+that a second record with the same name could overwrite (only a pending or `at shutdown:` pre-record can be replaced now).
 
 Running the stricter suite then showed both sides of the exception bar:
 - **A code bug.** A new test calling `ToString()` on a `ValueType` enum threw on every build, in TDB 70 and TDB 83
