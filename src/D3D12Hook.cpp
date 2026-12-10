@@ -529,6 +529,7 @@ void D3D12Hook::hook_impl() {
     hook_streamline();
 
     m_present_hook.reset();
+    m_present1_hook.reset();
     m_swapchain_hook.reset();
 
     m_is_phase_1 = true;
@@ -536,6 +537,12 @@ void D3D12Hook::hook_impl() {
     auto& present_fn = s_swapchain_vtable[8]; // Present
     m_present_hook = std::make_unique<PointerHook>(&present_fn, &D3D12Hook::present);
     s_original_present = m_present_hook->get_original<void*>();
+
+    auto& present1_fn = s_swapchain_vtable[22]; // Present1
+    if (present1_fn != nullptr) {
+        m_present1_hook = std::make_unique<PointerHook>(&present1_fn, &D3D12Hook::present1);
+        s_original_present1 = m_present1_hook->get_original<void*>();
+    }
 
     if (s_create_swapchain_hook == nullptr) {
         auto& create_swapchain_fn = s_factory_vtable[15]; // CreateSwapChainForHwnd
@@ -559,6 +566,7 @@ bool D3D12Hook::unhook() {
     spdlog::info("Unhooking D3D12");
 
     m_present_hook.reset();
+    m_present1_hook.reset();
     m_swapchain_hook.reset();
 
     m_hooked = false;
@@ -569,9 +577,26 @@ bool D3D12Hook::unhook() {
 
 thread_local int32_t g_present_depth = 0;
 
-HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_interval, uint64_t flags, void* r9) {
+HRESULT D3D12Hook::present_impl(IDXGISwapChain3* swap_chain, uint64_t sync_interval, uint64_t flags, void* r9, PresentKind kind) {
     while (g_framework == nullptr) {
         std::this_thread::yield();
+    }
+
+    const auto call_original_fn = [&](void* fn_ptr) -> HRESULT {
+        if (kind == PresentKind::Present1) {
+            return ((decltype(D3D12Hook::present1)*)fn_ptr)(
+                swap_chain, static_cast<UINT>(sync_interval), static_cast<UINT>(flags), static_cast<const DXGI_PRESENT_PARAMETERS*>(r9));
+        }
+
+        return ((decltype(D3D12Hook::present)*)fn_ptr)(swap_chain, sync_interval, flags, r9);
+    };
+
+    const auto original_shared = kind == PresentKind::Present1 ? s_original_present1 : s_original_present;
+
+    // If Present forwards internally to Present1 (or vice versa) on the same thread, pass through without
+    // re-running callbacks or triggering the infinite-recursion byte restoration path.
+    if (s_active_present_kind != PresentKind::None && s_active_present_kind != kind) {
+        return call_original_fn(original_shared);
     }
 
     HWND swapchain_wnd{nullptr};
@@ -583,37 +608,44 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     const auto game_wnd = g_framework->get_window();
 
     if (game_wnd != nullptr && swapchain_wnd != game_wnd) {
-        return ((decltype(D3D12Hook::present)*)s_original_present)(swap_chain, sync_interval, flags, r9);
+        return call_original_fn(original_shared);
     }
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     auto d3d12 = g_d3d12_hook;
 
-    decltype(D3D12Hook::present)* present_fn{nullptr};
+    if (d3d12 == nullptr || !d3d12->m_hooked) {
+        return call_original_fn(original_shared);
+    }
+
+    void* present_fn{nullptr};
 
     if (d3d12->m_is_phase_1) {
-        present_fn = d3d12->m_present_hook->get_original<decltype(D3D12Hook::present)*>();
+        present_fn = kind == PresentKind::Present1 ? d3d12->m_present1_hook->get_original<void*>()
+                                                   : d3d12->m_present_hook->get_original<void*>();
     } else {
-        present_fn = d3d12->m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
+        present_fn = kind == PresentKind::Present1 ? d3d12->m_swapchain_hook->get_method<void*>(22)
+                                                   : d3d12->m_swapchain_hook->get_method<void*>(8);
     }
 
     if (d3d12->m_is_phase_1 && WindowFilter::get().is_filtered(swapchain_wnd)) {
         //present_fn = d3d12->m_present_hook->get_original<decltype(D3D12Hook::present)*>();
-        return present_fn(swap_chain, sync_interval, flags, r9);
+        return call_original_fn(present_fn);
     }
 
     if (!d3d12->m_is_phase_1 && swap_chain != d3d12->m_swapchain_hook->get_instance()) {
-        return present_fn(swap_chain, sync_interval, flags, r9);
+        return call_original_fn(present_fn);
     }
 
     if (d3d12->m_is_phase_1) {
-        // Remove the present hook, we will just rely on the vtable hook below
+        // Remove the present hooks, we will just rely on the vtable hook below
         // because we don't want to cause any conflicts with other hooks
         // vtable hooks are the least intrusive
         // And doing a global pointer replacement seems to have
         // conflicts with Streamline's hooks, causing unexplainable crashes
         d3d12->m_present_hook.reset();
+        d3d12->m_present1_hook.reset();
 
         // vtable hook the swapchain instead of global hooking
         // this seems safer for whatever reason
@@ -624,9 +656,11 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         d3d12->m_swapchain_hook->hook_method(8, (uintptr_t)&D3D12Hook::present);
         d3d12->m_swapchain_hook->hook_method(13, (uintptr_t)&D3D12Hook::resize_buffers);
         d3d12->m_swapchain_hook->hook_method(14, (uintptr_t)&D3D12Hook::resize_target);
+        d3d12->m_swapchain_hook->hook_method(22, (uintptr_t)&D3D12Hook::present1);
         d3d12->m_is_phase_1 = false;
 
-        present_fn = d3d12->m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
+        present_fn = kind == PresentKind::Present1 ? d3d12->m_swapchain_hook->get_method<void*>(22)
+                                                   : d3d12->m_swapchain_hook->get_method<void*>(8);
     }
 
     d3d12->m_inside_present = true;
@@ -665,11 +699,13 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
             spdlog::info("Present fixed");
         }
 
-        if ((uintptr_t)present_fn != (uintptr_t)D3D12Hook::present && g_present_depth == 1) {
+        const auto current_hook_fn = kind == PresentKind::Present1 ? (uintptr_t)&D3D12Hook::present1 : (uintptr_t)&D3D12Hook::present;
+
+        if ((uintptr_t)present_fn != current_hook_fn && g_present_depth == 1) {
             spdlog::info("Attempting to call real present function");
 
             ++g_present_depth;
-            const auto result = present_fn(swap_chain, sync_interval, flags, r9);
+            const auto result = call_original_fn(present_fn);
             --g_present_depth;
 
             if (result != S_OK) {
@@ -688,11 +724,13 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     }
 
     ++g_present_depth;
+    const auto prev_present_kind = s_active_present_kind;
+    s_active_present_kind = kind;
 
     auto result = S_OK;
     
     if (!d3d12->m_ignore_next_present) {
-        result = present_fn(swap_chain, sync_interval, flags, r9);
+        result = call_original_fn(present_fn);
 
         if (result != S_OK) {
             spdlog::error("Present failed: {:x}", result);
@@ -701,6 +739,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         d3d12->m_ignore_next_present = false;
     }
 
+    s_active_present_kind = prev_present_kind;
     --g_present_depth;
 
     if (d3d12->m_on_post_present) {
@@ -710,6 +749,14 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     d3d12->m_inside_present = false;
     
     return result;
+}
+
+HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_interval, uint64_t flags, void* r9) {
+    return present_impl(swap_chain, sync_interval, flags, r9, PresentKind::Present);
+}
+
+HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS* present_parameters) {
+    return present_impl(swap_chain, sync_interval, flags, const_cast<DXGI_PRESENT_PARAMETERS*>(present_parameters), PresentKind::Present1);
 }
 
 thread_local int32_t g_resize_buffers_depth = 0;
