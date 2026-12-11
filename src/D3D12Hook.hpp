@@ -140,6 +140,9 @@ protected:
     static inline std::unique_ptr<PointerHook> s_create_swapchain_hook{};
     static inline void** s_factory_vtable{ nullptr };
     static inline void** s_swapchain_vtable{ nullptr };
+    // The Present the phase 1 hook replaced in the shared vtable. Static so a Present for another window can call it
+    // without the hook lock.
+    static inline void* s_original_present{ nullptr };
     
     OnPresentFn m_on_present{ nullptr };
     OnPresentFn m_on_post_present{ nullptr };

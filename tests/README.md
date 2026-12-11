@@ -9,7 +9,7 @@ installed game.
 | `api` | `lua/rftest_api.lua` | The documented Lua API (reframework-book `src/api`): `re`, `log`, `thread`, `json`, `fs`, `io`, `sdk` type database, managed objects, strings, arrays, `ValueType`, scene access, `sdk.hook`, math types, `imgui`, `draw` | all PASS |
 | `regression` | `lua/rftest_regression.lua` | Tests for the Lua bugs fixed in the 2026-11 bug hunt; some bugs have several, and a few ImGui fixes have none (`set_tooltip`/`tree_node_*` format strings, `end_rect`, `add_ellipse`, `path_elliptical_arc_to`, the `world_text` default color) | all PASS. On builds without the fixes all FAIL except five controls |
 | `plugin_api` | `plugin/rftest_plugin.cpp` | The C plugin API (`include/reframework/API.h`) and its C++ wrapper `API.hpp` (which the C# API uses): type database, invoke, managed objects, singletons, arrays, hooks, callbacks | all PASS |
-| `plugin_regression` | `plugin/rftest_plugin.cpp` | Plugin API bugs fixed in the same bug hunt, including two callback deadlocks; a Lua state the plugin creates with `create_script_state` keeps objects its script `add_ref()`s and releases them when deleted; a swap chain created for a window that is not the game's neither resets REFramework nor deadlocks, while one for the game's window still resets it | all PASS (the game hangs on builds without the deadlock fixes; see below) |
+| `plugin_regression` | `plugin/rftest_plugin.cpp` | Plugin API bugs fixed in the same bug hunt, including two callback deadlocks; a Lua state the plugin creates with `create_script_state` keeps objects its script `add_ref()`s and releases them when deleted; a swap chain created for a window that is not the game's neither resets REFramework nor deadlocks, while one for the game's window still resets it; a window titled like a VR runtime's that REFramework first sees late is filtered, also when its thread does not dispatch messages; a Present for a window that is not the game's does not deadlock | all PASS (the game hangs on builds without the deadlock fixes; see below) |
 | `csharp` | `csharp/rftest_csharp.cs` | The C# API (REFramework.NET), untyped: type database, method and field lookup, static/instance invoke, managed strings, struct arguments and returns, `ValueType` and boxed value-type instance calls, `MethodHook` (args, return replacement, `Skip`, a struct return with a Double), the `UpdateBehavior` callback | all PASS. Not in the default `-Suites`; needs REFramework.NET (`-CSharpBin`). The first launch in a game generates its reference assemblies, which takes a few minutes |
 | `config` | `run/Run-RFTests.ps1 -Scenario MalformedConfig` | A non-numeric value for a numeric config key must not stop REFramework from starting or discard later settings (kananlib `Config::get`) | PASS |
 
@@ -138,9 +138,9 @@ The regression suites are meant to fail on such builds, and they do so safely wh
 - The rooted-path tests write `\rftest_escape\` at the root of the game's drive when the fix is missing; the Windows
   runner deletes it unless it was already there before the run (the Linux runner doesn't yet).
 - The plugin's two callback re-entrancy tests deadlock the game without the fix. They run after the Lua suites
-  have written their results, followed only by the plugin's two-state test and its three swap chain tests, and all six
-  are recorded as FAIL before they start, so a hang still leaves complete results; the runner notices the hang and
-  kills the game.
+  have written their results, followed only by the plugin's two-state test, its three swap chain tests and its three
+  Present tests, and all nine are recorded as FAIL before they start, so a hang still leaves complete results; the
+  runner notices the hang and kills the game.
 - The plugin's swap chain tests create swap chains for a hidden window of their own, and one for the game's window
   with a description DXGI rejects (one buffer with a flip model), so the game's own swap chain is left alone. Each
   test first checks that the factory's `CreateSwapChainForHwnd` is REFramework's hook, and fails if it is not.
@@ -148,11 +148,33 @@ The regression suites are meant to fail on such builds, and they do so safely wh
     resets from every thread, so a game that resizes during its 60 presents fails it on a fixed build too.
   - The second deadlocks the game: a thread creating a swap chain for its own window while it holds a lock that an
     `on_device_reset` callback waits for (as an in-process OpenXR runtime does inside `xrBeginSession`).
-  - The third, the last test the plugin runs, models the other side of that deadlock: the reset that waits for the
+  - The third models the other side of that deadlock: the reset that waits for the
     lock comes from a swap chain for the game's window (as a resize's does), so it holds REFramework's hook lock.
     It hangs on a build that still takes that lock for another window's swap chain, and fails (`on_device_reset
     called 0 times on it`, `thread A went on because thread B finished`) on one that no longer resets for the game's
     window.
+- The plugin's three Present tests run last. They put REFramework back in its first hook phase, where Present is
+  hooked for every swap chain of the class, while a thread of theirs holds REFramework's hook lock inside
+  `on_device_reset` (a swap chain for the game's window whose reset creates a second one, nested); the game's own
+  Present waits for that lock meanwhile. REFramework hooks D3D12 again afterwards and takes the game's swap chain back.
+  - The first presents a swap chain for a window titled `rftest PimaxXR stand-in` twice, 2.5 s apart. On a build
+    whose window filter stops classifying windows after startup, the second Present becomes REFramework's swap chain
+    for a moment (the test fails with `phase 1 after it: no`); the reset that follows gives the game's back.
+  - The second does the same with another such window, but its thread presents it every 10 ms meanwhile instead of
+    dispatching messages. It hangs the game on a build whose filter reads the title with `GetWindowText` while
+    holding its lock: that sends the window a message and waits for the presenting thread, which waits for the lock.
+    The filter reads it with `InternalGetWindowText`, which sends no message.
+  - Since the Present hook checks the window before its lock (the third test's fix), these two windows never reach
+    the filter: REFramework knows the game's window long before the tests run and passes every other window's
+    Present straight on. On such builds the two tests only show that REFramework does not take another window's swap
+    chain; they catch a broken filter only on builds without that check (they were red on such builds before the
+    filter fix). The filter still decides for windows presented before the game's window is known, and in D3D11.
+  - The third deadlocks the game: a thread presenting a swap chain for its own window while it holds a lock that the
+    `on_device_reset` callback waits for (as an in-process OpenXR runtime presenting its preview window under its own
+    lock would). It presents twice, 500 ms apart, because the first Present of a window the filter has not seen is
+    always filtered. It hangs on a build whose Present hook takes the hook lock before it checks the window, or
+    checks it only with the filter. Each Present must also move the swap chain's present count by one, so a hook
+    that drops the Present fails.
 - The Lua regression test for hooking a struct-returning method with a float parameter hangs the
   game without the fix. It is a `last_frame_test`: it runs after the plugin suite finished, with its result
   pre-recorded as FAIL.
