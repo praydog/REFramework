@@ -458,6 +458,7 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"shared/sdk/REGameObject.hpp"
 		"shared/sdk/REGlobals.cpp"
 		"shared/sdk/REGlobals.hpp"
+		"shared/sdk/REManagedFrame.cpp"
 		"shared/sdk/REManagedObject.cpp"
 		"shared/sdk/REManagedObject.hpp"
 		"shared/sdk/REMath.hpp"

@@ -61,6 +61,32 @@ public:
         }
     };
 
+    // since 1.17: an engine managed frame around a unit of work on a plugin's own thread, for as long as the scope
+    // lives (begin_managed_frame / end_managed_frame in API.h). Construct and destroy it on the same thread.
+    struct ManagedFrame {
+        ManagedFrame()
+            : m_context{API::s_instance->get_vm_context()}
+        {
+            m_opened = m_context->begin_managed_frame();
+        }
+
+        virtual ~ManagedFrame() {
+            m_context->end_managed_frame();
+        }
+
+        ManagedFrame(const ManagedFrame&) = delete;
+        ManagedFrame& operator=(const ManagedFrame&) = delete;
+
+        // false where the frame is not available in this game (REFramework logs why) or the game shuts down.
+        bool opened() const {
+            return m_opened;
+        }
+
+    private:
+        API::VMContext* m_context{};
+        bool m_opened{};
+    };
+
 public:
     // ALWAYS call initialize first in reframework_plugin_initialize
     static auto& initialize(const REFrameworkPluginInitializeParam* param) {
@@ -1062,6 +1088,20 @@ public:
         void cleanup_after_exception(int32_t old_ref_count) {
             static const auto fn = API::s_instance->sdk()->vm_context->cleanup_after_exception;
             fn(*this, old_ref_count);
+        }
+
+        // since 1.17: an engine managed frame on this thread (see begin_managed_frame in API.h; the ManagedFrame scope
+        // does both). Call on the calling thread's own context. true: a frame was opened.
+        bool begin_managed_frame() {
+            static const auto fn = API::s_instance->sdk()->vm_context->begin_managed_frame;
+            return fn(*this) == REFRAMEWORK_ERROR_NONE;
+        }
+
+        // Ends the frame of this thread's latest begin_managed_frame. false: no begin was left to end, or this is another
+        // thread's context (the C function's result tells which).
+        bool end_managed_frame() {
+            static const auto fn = API::s_instance->sdk()->vm_context->end_managed_frame;
+            return fn(*this) == REFRAMEWORK_ERROR_NONE;
         }
     };
 

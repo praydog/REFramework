@@ -100,4 +100,41 @@ protected:
 
     static reframework::API* s_api;
 };
+
+/// <summary>
+/// An engine managed frame around a unit of work on a thread the game does not run: a thread, Task or timer callback
+/// of your own (plugin API 1.17, begin_managed_frame / end_managed_frame). Callbacks and hooks REFramework calls already
+/// run inside one.
+/// <para>
+/// Outside a frame the engine destroys an object at its last release at once, while the thread may still allocate from
+/// the object's page (a use-after-free); inside one it defers that to the frame's end, as on its own threads. When the
+/// thread's last frame ends, the objects created inside that nothing holds are destroyed: Globalize what must outlive it.
+/// </para>
+/// <code>using (new ManagedFrame()) { ...calls into the game... }</code>
+/// <para>
+/// Frames nest. Dispose it on the thread that created it (no <c>await</c> inside the <c>using</c>), and before the thread
+/// ends: a frame left open keeps the engine's deferred releases from ever being carried out. A Dispose on another thread
+/// is refused with an InvalidOperationException; a ManagedFrame that is never disposed is logged as an error when it is
+/// finalized. When the game shuts down (its first Terminate* / Finalize* application entry), no new frame opens (Opened is false) and
+/// REFramework waits up to 1 s for the open ones: a frame open during the teardown can crash the game at exit, so end
+/// frames promptly and stop calling into the game once it shuts down.
+/// </para>
+/// </summary>
+public ref class ManagedFrame {
+public:
+    ManagedFrame();
+    ~ManagedFrame();
+    !ManagedFrame();
+
+    /// <summary>False where the frame is not available in this game (REFramework logs why) or the game shuts down.</summary>
+    property bool Opened {
+        bool get() { return m_opened; }
+    }
+
+private:
+    ::REFrameworkVMContextHandle m_context; // the creating thread's
+    int m_thread_id; // the creating thread's managed thread id
+    bool m_opened;
+    bool m_ended;
+};
 }

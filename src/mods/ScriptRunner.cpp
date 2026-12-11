@@ -574,6 +574,9 @@ void ScriptState::on_update_transform(RETransform* transform) {
         }
         if (m_on_update_transform_fns.find(transform) != m_on_update_transform_fns.end()) {
             std::scoped_lock _{m_execution_mutex};
+            // Transform updates run on the engine's worker threads, outside its update scopes; as in
+            // on_pre_application_entry, the callback runs inside an engine frame (#1910).
+            sdk::VMContext::ScopedManagedFrame managed_frame{};
             handle_protected_result(m_on_update_transform_fns[transform](transform));
         }
     } catch (const std::exception& e) {
@@ -593,6 +596,10 @@ void ScriptState::on_pre_application_entry(size_t hash) {
 
         if (range.first != range.second) {
             std::scoped_lock _{ m_execution_mutex };
+            // Application entries run on the game thread outside the engine's update scopes. The callbacks run inside
+            // an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end instead of
+            // destroying objects (and their local pages) at once (#1910).
+            sdk::VMContext::ScopedManagedFrame managed_frame{};
 
             // Collect callbacks that requested to be removed so we can erase them after iterating.
             std::vector<sol::protected_function> to_remove{};
@@ -629,6 +636,8 @@ void ScriptState::on_application_entry(size_t hash) {
 
             if (range.first != range.second) {
                 std::scoped_lock _{ m_execution_mutex };
+                // As in on_pre_application_entry (#1910).
+                sdk::VMContext::ScopedManagedFrame managed_frame{};
 
                 // Collect callbacks that requested to be removed so we can erase them after iterating.
                 std::vector<sol::protected_function> to_remove{};
@@ -703,6 +712,15 @@ bool ScriptState::on_pre_gui_draw_element(REComponent* gui_element, void* contex
         std::scoped_lock _{ m_execution_mutex };
 
         auto guard = m_pre_gui_draw_element_fns.acquire_iteration();
+        // GUI elements are drawn on the game thread and the engine's worker threads, outside its update scopes; as in
+        // on_pre_application_entry, the callbacks run inside an engine frame (#1910). Only when there are callbacks:
+        // this runs for every element.
+        std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+        if (!m_pre_gui_draw_element_fns.empty()) {
+            managed_frame.emplace();
+        }
+
         for (auto& fn : m_pre_gui_draw_element_fns.get()) {
             if (auto result = handle_protected_result(fn(gui_element, context)); result.valid()) {
                 auto result_obj = result.get<sol::object>();
@@ -730,6 +748,13 @@ void ScriptState::on_gui_draw_element(REComponent* gui_element, void* context) {
         std::scoped_lock _{ m_execution_mutex };
 
         auto guard = m_gui_draw_element_fns.acquire_iteration();
+        // As in on_pre_gui_draw_element (#1910).
+        std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+        if (!m_gui_draw_element_fns.empty()) {
+            managed_frame.emplace();
+        }
+
         for (auto& fn : m_gui_draw_element_fns.get()) {
             auto result = handle_protected_result(fn(gui_element, context));
 

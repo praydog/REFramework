@@ -70,13 +70,17 @@ class REFrameworkWebAPI {
 
     static void HandleRequest(HttpListenerContext ctx) {
         if (s_cts.IsCancellationRequested) return;
-        bool calledGameApi = false;
         try {
             var path = ctx.Request.Url.AbsolutePath.TrimEnd('/').ToLower();
 
             // API endpoints
             if (path.StartsWith("/api")) {
-                calledGameApi = true;
+                // Game API calls on a thread-pool thread: inside an engine managed frame, which cleans up the thread-local
+                // managed objects they created when it ends. It ends once the response's JSON is made (that may still
+                // read game objects) and before the response is written: while any thread holds a frame, the engine keeps
+                // every thread's deferred releases waiting, so a slow client must not hold it open. (Dispose ends it
+                // early; the using's Dispose then does nothing.)
+                using var frame = new ManagedFrame();
                 var method = ctx.Request.HttpMethod;
 
                 // POST endpoints
@@ -99,12 +103,15 @@ class REFrameworkWebAPI {
                     };
 
                     if (postResult == null) {
+                        frame.Dispose();
                         ctx.Response.StatusCode = 404;
                         WriteJson(ctx.Response, new { error = "Not found" });
                         return;
                     }
 
-                    WriteJson(ctx.Response, postResult);
+                    var postJson = ToJson(postResult);
+                    frame.Dispose();
+                    WriteJsonBytes(ctx.Response, postJson);
                     return;
                 }
 
@@ -112,6 +119,7 @@ class REFrameworkWebAPI {
                 if (path == "/api/help") {
                     var agentMd = Path.Combine(s_webRoot, "AGENT.md");
                     if (File.Exists(agentMd)) {
+                        frame.Dispose();
                         var text = File.ReadAllText(agentMd);
                         ctx.Response.ContentType = "text/plain; charset=utf-8";
                         ctx.Response.Headers.Add("Access-Control-Allow-Origin", "*");
@@ -160,12 +168,15 @@ class REFrameworkWebAPI {
                 };
 
                 if (result == null) {
+                    frame.Dispose();
                     ctx.Response.StatusCode = 404;
                     WriteJson(ctx.Response, new { error = "Not found" });
                     return;
                 }
 
-                WriteJson(ctx.Response, result);
+                var json = ToJson(result);
+                frame.Dispose();
+                WriteJsonBytes(ctx.Response, json);
                 return;
             }
 
@@ -178,13 +189,6 @@ class REFrameworkWebAPI {
                 ctx.Response.StatusCode = 500;
                 WriteJson(ctx.Response, new { error = e.Message });
             } catch (ObjectDisposedException) { }
-        } finally {
-            // Clean up thread-local managed objects created by game API calls.
-            // Only call when we actually invoked game APIs — calling on a thread
-            // that only served static files can crash if there's no frame to GC.
-            if (calledGameApi) {
-                try { API.LocalFrameGC(); } catch { }
-            }
         }
     }
 
@@ -210,11 +214,18 @@ class REFrameworkWebAPI {
         } catch (ObjectDisposedException) { }
     }
 
+    static byte[] ToJson(object data) {
+        return JsonSerializer.SerializeToUtf8Bytes(data, new JsonSerializerOptions { WriteIndented = true });
+    }
+
     static void WriteJson(HttpListenerResponse response, object data) {
+        WriteJsonBytes(response, ToJson(data));
+    }
+
+    static void WriteJsonBytes(HttpListenerResponse response, byte[] json) {
         try {
             response.ContentType = "application/json";
             response.Headers.Add("Access-Control-Allow-Origin", "*");
-            var json = JsonSerializer.SerializeToUtf8Bytes(data, new JsonSerializerOptions { WriteIndented = true });
             response.OutputStream.Write(json);
             response.Close();
         } catch (ObjectDisposedException) {

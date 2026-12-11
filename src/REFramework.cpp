@@ -578,6 +578,16 @@ REFramework::REFramework(HMODULE reframework_module)
 
         // Seen in SF6
         IntegrityCheckBypass::remove_stack_destroyer();
+
+        // The engine functions REFramework's managed frame needs (#1910) are found by static analysis and emulation of
+        // the game's code, up to 2 s: done here, while the game is frozen, where the VM already exists. Otherwise the
+        // game data thread does it on first use, while the game runs.
+        try {
+            spdlog::info("[REFramework] Managed frame functions resolved while the game is frozen: {}", sdk::VMContext::resolve_while_frozen());
+        } catch (...) {
+            spdlog::error("[REFramework] Resolving the managed frame functions while the game is frozen threw");
+        }
+
         pristine_syscalls.restore();
         suspender.resume();
     }
@@ -899,6 +909,16 @@ void REFramework::run_imgui_frame(bool from_present) {
     
     ImGui_ImplWin32_NewFrame();
 
+    {
+    // The game thread at BeginRendering runs outside the engine's update scopes. Mods, scripts and plugins called below
+    // run inside an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end
+    // instead of destroying objects (and their local pages) at once (#1910).
+    std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+    if (is_init_ok && !from_present) {
+        managed_frame.emplace();
+    }
+
     // from_present is so we don't accidentally
     // run script/game code within the present thread.
     if (is_init_ok && !from_present) {
@@ -914,6 +934,7 @@ void REFramework::run_imgui_frame(bool from_present) {
 
     draw_ui();
     m_last_draw_ui = m_draw_ui;
+    }
 
     ensure_ui_layout_baseline();
     process_ui_layout_save(from_present);

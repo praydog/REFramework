@@ -651,6 +651,206 @@ do
             .. "still happen, within %d frames)", frame - 1, RELEASE_BOUND))
         return string.format("released array destroyed %d frames after release()", frame - 1)
     end)
+
+    -- The same last release made by the engine itself, inside a method a script calls from re.on_frame (issue #1910).
+    -- System.Array.SetValue stores a new array into a kept array: the engine's add_ref makes the new array and its page
+    -- global. SetValue(nil) at that index is the engine's release, 1 -> 0. Inside the engine's update scopes that
+    -- release is queued until after the local cleanup and the array stays at count 1. re.on_frame runs outside them, so
+    -- the engine destroys the array at once and releases its page reference while the thread still allocates from the
+    -- page. REFramework's own deferred release (above) never sees this release. Repeated 100 times a frame from
+    -- re.on_frame, it crashed RE4 within the first second in 3 of 3 runs; the same calls from a game update method ran
+    -- 714,000 times per run without a crash. keep holds the page, so an unfixed build records the failure instead of
+    -- freeing it.
+    local SET_VALUE = "SetValue(System.Object, System.Int32)"
+    -- The engine's store and release on a new array whose page keep holds. Returns what check_engine_release needs.
+    -- The engine carries out deferred releases at the end of a frame only when it holds two or more (EndGlobalFrame
+    -- flushes when its queue count is above 1: RE2, RE4, RE9, SF6, DMC5, Kunitsu-Gami); a single one waits for the next.
+    -- DMC5's title defers none of its own (one deferred release stayed queued for 40 frames, and was carried out the frame
+    -- after a second one arrived), so the pair is followed by the same store and release on a second new array in keep's
+    -- page.
+    local function engine_release_pair()
+        H.truthy(rftest_peek, "rftest_peek (registered by tests/plugin's rftest_plugin.dll)")
+        local set_value = sdk.find_type_definition("System.Array"):get_method(SET_VALUE)
+        if set_value == nil then H.skip("System.Array." .. SET_VALUE .. " is not in this game") end
+        local holder = sdk.create_managed_array("System.Object", 2):add_ref()
+        local a, keep = new_page_pair(400)
+        if a == nil then H.skip("no new System.Object[4] array started a local engine page in 400 allocations") end
+        local second = sdk.create_managed_array("System.Object", 4)
+        keep.arr:add_ref()
+        if count_of(a.page) ~= 1 or count_of(keep.addr) ~= 1 or page_of(second:get_address()) ~= a.page then
+            kept[#kept + 1] = keep.arr
+            H.skip(string.format("engine page layout not recognized: page count %s, array count %s, next array in "
+                .. "the page %s", tostring(count_of(a.page)), tostring(count_of(keep.addr)),
+                tostring(page_of(second:get_address()) == a.page)))
+        end
+        set_value:call(holder, a.arr, 0)
+        local stored, before = count_of(a.addr), count_of(a.page)
+        set_value:call(holder, nil, 0)
+        local count, after = count_of(a.addr), count_of(a.page)
+        set_value:call(holder, second, 1)
+        set_value:call(holder, nil, 1)
+        return { a = a, keep = keep, holder = holder, stored = stored, before = before, count = count, after = after }
+    end
+    -- Polls the released array from the second frame after the pair (made in frame pair_frame) until the engine destroyed
+    -- it; then the checks. false while waiting, the detail when done.
+    local function check_engine_release(e, frame, pair_frame)
+        if frame < pair_frame + 2 then return false end
+        local a_count = count_of(e.a.addr)
+        if a_count ~= 0 and frame - pair_frame < RELEASE_BOUND then return false end
+        e.keep.arr:release()
+        e.holder:release()
+        H.eq(e.stored, 1, "new array's engine count once SetValue stored it")
+        H.eq(e.before, 2, "page count with both arrays global")
+        H.eq(e.count, 1, "engine count right after SetValue(nil) (0: the engine destroyed it at once)")
+        H.eq(e.after, 2, "page count right after SetValue(nil) (1: the engine released the page reference at once)")
+        H.eq(a_count, 0, string.format("array's engine count %d frames after SetValue(nil) (the release must still "
+            .. "happen, within %d frames)", frame - pair_frame, RELEASE_BOUND))
+        return string.format("array destroyed %d frames after SetValue(nil)", frame - pair_frame)
+    end
+    local estate
+    S:frame_test("an object the engine releases inside a call from re.on_frame stays alive until its local cleanup", function(frame)
+        if frame == 1 then
+            estate = engine_release_pair()
+            return false
+        end
+        return check_engine_release(estate, frame, 1)
+    end)
+
+    -- The same from REFramework's other callbacks that run outside the engine's update scopes (measured in RE2, RE4 and
+    -- RE9: reference count 0 and VM count 0 in each): application entries before and after the engine's function, GUI
+    -- element drawing (the game thread and the engine's worker threads) and transform updates (worker threads). The
+    -- #1910 stress (100 engine store/release pairs a frame) from each of these crashed RE4 on master within 16 s. The
+    -- callback makes the pair once, the frame test asks for it and polls. install(fn) registers the callback and returns
+    -- true, or false while what it needs doesn't exist yet (it is retried each frame). A callback that never runs within
+    -- bound frames (CALLBACK_BOUND unless given) is a FAIL.
+    local CALLBACK_BOUND = 300
+    local function callback_release_test(test_name, install, bound)
+        bound = bound or CALLBACK_BOUND
+        local wanted, result, pair_frame, test_frame = false, nil, nil, 0
+        local function in_callback()
+            if not wanted or result ~= nil then return end
+            result = table.pack(pcall(engine_release_pair))
+            pair_frame = test_frame
+        end
+        S:frame_test(test_name, function(frame)
+            test_frame = frame
+            if not wanted then
+                wanted = install(in_callback)
+                if not wanted and frame >= bound then H.truthy(false, "callback installed within " .. bound .. " frames") end
+                return false
+            end
+            if result == nil then
+                if frame >= bound then H.truthy(false, "the callback ran within " .. bound .. " frames") end
+                return false
+            end
+            if not result[1] then error(result[2], 0) end
+            return check_engine_release(result[2], frame, pair_frame)
+        end)
+    end
+    callback_release_test("an object the engine releases inside a call from re.on_pre_application_entry stays alive until its local cleanup",
+        function(fn) re.on_pre_application_entry("UpdateBehavior", fn); return true end)
+    callback_release_test("an object the engine releases inside a call from re.on_application_entry stays alive until its local cleanup",
+        function(fn) re.on_application_entry("UpdateBehavior", fn); return true end)
+    -- The GUI callbacks run only once the game draws GUI elements: MH Wilds draws its first one 480 to 540 frames after
+    -- the scripts load (master and fixed builds alike), the other 19 games within the first 300.
+    local GUI_BOUND = 1800
+    callback_release_test("an object the engine releases inside a call from re.on_pre_gui_draw_element stays alive until its local cleanup",
+        function(fn) re.on_pre_gui_draw_element(function() fn(); return true end); return true end, GUI_BOUND)
+    callback_release_test("an object the engine releases inside a call from re.on_gui_draw_element stays alive until its local cleanup",
+        function(fn) re.on_gui_draw_element(function() fn() end); return true end, GUI_BOUND)
+    -- A transform the test moves itself. The update_transform callback runs when the engine's scene job updates a
+    -- transform. At the title that is only the primary camera's in RE4 and DMC5, and none at all in SF6, MH Rise, AAJT,
+    -- Onimusha 2 and MMSF (up to 1140 scene transforms hooked there). A GameObject made in the scene's first folder and
+    -- moved in re.on_pre_application_entry("UpdateBehavior"), before the scene update, is updated every frame on the
+    -- engine's worker threads; moved from re.on_frame, after the scene update, it never is. The first update after the
+    -- install makes the pair (the install runs in the frame test, which holds the Lua state until the test is waiting);
+    -- the GameObject is destroyed at the next UpdateBehavior.
+    local moved
+    re.on_pre_application_entry("UpdateBehavior", function()
+        if moved == nil then return end
+        if moved.done then
+            moved.go:call("destroy(via.GameObject)", moved.go)
+            moved.go:release()
+            moved = nil
+            return
+        end
+        moved.n = moved.n + 1
+        moved.transform:call("set_Position", Vector3f.new((moved.n % 100) * 0.01, 1000.0, 0.0))
+    end)
+    callback_release_test("an object the engine releases inside a call from a transform's hook_update stays alive until its local cleanup",
+        function(fn)
+            local scene = sdk.call_native_func(sdk.get_native_singleton("via.SceneManager"),
+                sdk.find_type_definition("via.SceneManager"), "get_CurrentScene()")
+            local go = sdk.find_type_definition("via.GameObject"):get_method("create(System.String, via.Folder)")
+                :call(nil, "rftest_hook_update", scene:call("get_FirstFolder()"))
+            go:add_ref()
+            local state = { go = go, transform = go:call("get_Transform"), n = 0, done = false }
+            state.transform:hook_update(function()
+                fn()
+                state.done = true
+            end)
+            moved = state
+            return true
+        end)
+
+    -- A call from re.on_frame that faults inside an engine frame. REFramework's exception cleanup
+    -- (VMContext::cleanup_after_exception) undoes what the engine's native->managed transition left open when the
+    -- managed code faulted: one reference count of the thread context. With REFramework's frame around re.on_frame
+    -- (#1910) the count is 1 before the call and 2 at the fault. The engine's own leave at 2 only counts down; its
+    -- LocalFrameGC and EndGlobalFrame belong to the frame's end, at 0. Run at the fault, they destroy the frame's local
+    -- objects and end REFramework's frame while re.on_frame still runs: the VM's global frame count drops to 0 (engine
+    -- releases are immediate again, the #1910 crash), and REFramework's own EndGlobalFrame at the frame's end takes it
+    -- below 0. The fault: a System.Action whose method the test plugin points at its engine_call_fault, which raises
+    -- the counts as the engine's transition does and then reads through null. System.Action.Invoke() runs it from the
+    -- engine's code (the engine's delegate invoke itself opens no frame: measured in RE2, RE4 and RE9). Games where
+    -- REFramework cleans up with the engine's full cleanup function (used when the separate functions aren't found)
+    -- already only count down there, and where other threads hold engine frames at that moment the VM count stays
+    -- above 0: a pass in those on an unfixed build proves nothing. A last test: on an unfixed build the early
+    -- LocalFrameGC destroys this frame's local objects. When it finds the VM count at 0 with this thread's frame open,
+    -- the test puts the count back to 1 so the rest of the run is not affected. The transition also raised the local
+    -- frame depth, and its leave never ran: the cleanup must put the depth back too. A depth left one higher (every
+    -- game, before that fix) is a FAIL; the test then puts it back so later frames are not affected.
+    S:last_frame_test("a call that faults inside an engine frame from re.on_frame leaves REFramework's frame open", function()
+        H.truthy(rftest_fault_in_engine_call, "rftest_fault_in_engine_call (registered by tests/plugin's rftest_plugin.dll)")
+        local ctx = sdk.to_int64(sdk.get_thread_context())
+        local vm = rftest_peek(ctx + 0x58)
+        local function counters()
+            return s32(rftest_peek(ctx + 0x78, 4)), s32(rftest_peek(ctx + 0x7C, 4)), s32(rftest_peek(vm + 0x458, 4))
+        end
+        local rc0, depth0, count0 = counters()
+        H.truthy(rc0 >= 1, string.format("re.on_frame inside a managed frame (thread reference count %d, VM count %d)",
+            rc0, count0))
+        local d = sdk.create_delegate("System.Action", 1)
+        d:add_ref()
+        d[0] = function() end
+        local retargeted, why = rftest_fault_in_engine_call(d:get_address())
+        H.truthy(retargeted, "delegate method pointed at the plugin's engine_call_fault (" .. tostring(why) .. ")")
+        local faults = rftest_engine_call_faults()
+        local ok, err = pcall(function() d:call("Invoke") end)
+        local rc1, depth1, count1 = counters()
+        local repaired = ""
+        if count1 == 0 and rc1 >= 1 then
+            rftest_poke(vm + 0x458, 1, 4)
+            repaired = "; VM count put back to 1"
+        end
+        local depth_repaired = ""
+        if depth1 ~= depth0 then
+            rftest_poke(ctx + 0x7C, depth0, 4)
+            depth_repaired = "; depth put back"
+        end
+        d:release()
+        H.eq(rftest_engine_call_faults() - faults, 1, "faults in the plugin's engine_call_fault (Invoke reached it)")
+        H.eq(ok, false, "Invoke() of the faulting delegate raised")
+        H.truthy(tostring(err):find("Invoke threw an exception", 1, true), "the invoke's error (" .. tostring(err) .. ")")
+        local detail = string.format("thread reference count %d -> %d, VM global frame count %d -> %d, local frame depth "
+            .. "%d -> %d%s%s", rc0, rc1, count0, count1, depth0, depth1, repaired, depth_repaired)
+        H.eq(rc1, rc0, "thread reference count after the failed call (" .. detail .. ")")
+        H.truthy(count1 >= 1, "VM global frame count after the failed call, with this thread's frame open (0: the "
+            .. "cleanup ended REFramework's frame; " .. detail .. ")")
+        H.eq(depth1, depth0, "local frame depth after the failed call (one higher: the cleanup left the faulted "
+            .. "transition's depth; " .. detail .. ")")
+        return detail
+    end)
 end
 
 -------------------------------------------------------------------------------------------------------------------

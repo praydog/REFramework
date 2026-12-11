@@ -4252,7 +4252,7 @@ int32_t ObjectExplorer::get_field_offset(REManagedObject* obj, VariableDescripto
             }
             // Access violation occurred. Good thing we handle it.
             catch (const sdk::VMContext::Exception&) {
-                thread_context->cleanup_after_exception(scoped_translator.get_prev_reference_count());
+                thread_context->cleanup_after_exception(scoped_translator.get_prev_reference_count(), scoped_translator.get_prev_local_frame_depth());
 
                 same = false;
                 break;

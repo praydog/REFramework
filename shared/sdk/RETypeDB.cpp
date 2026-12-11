@@ -736,7 +736,7 @@ void sdk::REMethodDefinition::invoke(void* object, const std::span<void*>& args,
             const auto decltype_name = declaring_type != nullptr ? declaring_type->get_full_name() : "unknownclass";
 
             spdlog::error("Exception thrown in REMethodDefinition::invoke for {}.{}", decltype_name, get_name());
-            context->cleanup_after_exception(scoped_translator.get_prev_reference_count());
+            context->cleanup_after_exception(scoped_translator.get_prev_reference_count(), scoped_translator.get_prev_local_frame_depth());
             
             memset(&out, 0, sizeof(out));
 
