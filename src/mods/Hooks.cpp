@@ -169,6 +169,7 @@ std::optional<std::string> Hooks::hook_update_transform() {
     struct TransformPattern {
         std::string pat;
         uint32_t offset;
+        bool in_index_loop{false}; // the hit must pass continues_index_loop (below)
     };
 
     /*
@@ -182,17 +183,45 @@ std::optional<std::string> Hooks::hook_update_transform() {
         { "33 D2 E8 ? ? ? ? B8 01 00 00 00 F0 0F", 3 }, // RE7/RE2/RE3 update to TDB v70/newer games?
         { "0F B6 D1 48 8B CB E8 ? ? ? ? 48 8B 9B ? ? ? ?", 7 }, // RE7
         { "0F B6 D0 48 8B CB E8 ? ? ? ? 48 8B 9B ? ? ? ?", 7 }, // RE7 Demo
-        { "31 D2 41 ? F8 E8 ? ? ? ? EB", 6}, // MHWILDS/TDB74+
-        { "31 D2 41 ? F8 E8 ? ? ? ? B8 01 00 00 00 F0", 6 }, // MHS3/TDB82+ (lock xadd after call)
+        { "31 D2 41 ? F8 E8 ? ? ? ? EB", 6, true }, // MHWILDS/TDB74+
+        { "31 D2 41 ? F8 E8 ? ? ? ? B8 01 00 00 00 F0", 6, true }, // MHS3/TDB82+ (lock xadd after call)
     };
 
+    // The UpdateTransform call sits in the transform job loop: the code after it, directly or behind a short jmp,
+    // takes the next index with the mov/lock xadd above. The short TDB74+ patterns also match other calls: in the
+    // MH Wilds beta (1.110) the first hit is a call to an unrelated function with 500 callers, and hooking that with
+    // UpdateTransform's 3-argument signature broke its float and stack arguments in every call.
+    const auto continues_index_loop = [](uintptr_t after_call) {
+        auto p = (const uint8_t*)after_call;
+
+        if (p[0] == 0xEB) {
+            p += 2 + (int8_t)p[1];
+        }
+
+        constexpr std::array<uint8_t, 8> mov_eax_1_lock_xadd{ 0xB8, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1 };
+        return std::equal(mov_eax_1_lock_xadd.begin(), mov_eax_1_lock_xadd.end(), p);
+    };
+
+    const auto game_end = (uintptr_t)game + utility::get_module_size(game).value_or(0);
     uintptr_t update_transform = 0;
 
     for (auto& pat : pats) {
-        auto result = utility::scan(game, pat.pat.c_str());
+        for (auto result = utility::scan(game, pat.pat.c_str());
+             result.has_value();
+             result = utility::scan(*result + 1, game_end - (*result + 1), pat.pat.c_str()))
+        {
+            const auto call_target = utility::calculate_absolute(*result + pat.offset);
 
-        if (result) {
-            update_transform = utility::calculate_absolute(*result + pat.offset);
+            if (pat.in_index_loop && !continues_index_loop(*result + pat.offset + 4)) {
+                spdlog::info("Skipping UpdateTransform candidate {:x}: the call at {:x} is not in the transform job loop", call_target, *result + pat.offset - 1);
+                continue;
+            }
+
+            update_transform = call_target;
+            break;
+        }
+
+        if (update_transform != 0) {
             break;
         }
     }
