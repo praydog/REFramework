@@ -2,14 +2,16 @@
 
 // Runtime-dispatch layouts for REType and related structs.
 // Under REFRAMEWORK_UNIVERSAL, the global REType is the RE8 layout (0x60).
-// MHWILDS/RE9 have a larger REType (0x68) with fields shifted after offset 0x28.
+// Some games (MH Wilds 1.x, RE9, DD2) have a larger REType (0x68) with the pointers shifted by 8.
+// Which one the running game uses is detected at runtime (detect_retype_layout() in REType.cpp).
 // This header provides the alternate layouts in namespaces for runtime casting.
 
+#include <atomic>
 #include <cstdint>
 
 #include "GameIdentity.hpp"
 
-// MHWILDS/RE9 REType layout (0x68) — super at 0x40 instead of 0x38
+// The 0x68 REType layout (release MH Wilds, RE9, DD2) — super at 0x40 instead of 0x38
 namespace reclass_mhwilds {
 
 class REFieldList;
@@ -42,12 +44,40 @@ static_assert(sizeof(REType) == 0x68);
 
 } // namespace reclass_mhwilds
 
-// Returns true if the running game uses the 0x68 REType layout (super at 0x40, +8 shift).
-// Only MHWILDS and RE9 have this; MHSTORIES3/PRAGMATA are 0x60 despite tdb >= 82.
-// TODO: We need to automate this probably, DD2 is 0x68 despite TDB 83.
-inline bool retype_has_shifted_pointers() {
+namespace sdk::retype_layout {
+enum class State : uint8_t {
+    UNKNOWN,   // not detected yet
+    UNSHIFTED, // 0x60: super 0x38, fields 0x50, classInfo 0x58
+    SHIFTED,   // 0x68: super 0x40, fields 0x58, classInfo 0x60
+};
+
+// Written once by detect_retype_layout(); read on every accessor call.
+extern std::atomic<State> g_state;
+
+// The layout the game-id table predicts. Only used before the TDB exists
+// and when detection fails; detection logs whenever the two disagree.
+inline bool game_id_says_shifted() {
     const auto& gi = sdk::GameIdentity::get();
     return gi.is_mhwilds() || gi.is_re9() || gi.is_dd2();
+}
+
+// Checks which layout the live REType objects of a few known types match:
+// their classInfo must point back at the type definition they came from, and
+// their super chain must be a chain of named types that ends in null.
+// Caches and logs the result once the TDB exists. Defined in REType.cpp.
+bool detect_retype_layout();
+} // namespace sdk::retype_layout
+
+// Returns true if the running game uses the 0x68 REType layout (super at 0x40, +8 shift).
+// The beta of MH Wilds (TDB 81, like release Wilds) went back to 0x60, so a game id is not enough.
+inline bool retype_has_shifted_pointers() {
+    const auto state = sdk::retype_layout::g_state.load(std::memory_order_relaxed);
+
+    if (state != sdk::retype_layout::State::UNKNOWN) [[likely]] {
+        return state == sdk::retype_layout::State::SHIFTED;
+    }
+
+    return sdk::retype_layout::detect_retype_layout();
 }
 
 // Returns true if typeCRC/size fields are reordered relative to RE8.
@@ -64,7 +94,7 @@ inline bool retype_has_field_reorder() {
 // Runtime accessors for REType fields that differ between layouts.
 // Fields at offsets 0x00-0x0020 (through `name`) are identical in all layouts.
 // Scalar fields (size, typeCRC) swap positions in tdb >= 81.
-// Pointer fields (super, childType, chainType, fields, classInfo) shift +8 only in MHWILDS/RE9.
+// Pointer fields (super, childType, chainType, fields, classInfo) shift +8 in the 0x68 layout.
 // Member method implementations for REType dispatching accessors.
 // These are declared in ReClass_Internal_RE8.hpp and defined here
 // because they need GameIdentity.hpp which isn't available in the

@@ -170,7 +170,7 @@ struct RETypeCLR : public ::REType {
     }
 
     // Direct member access is only valid for the non-shifted REType layout.
-    // Use get_deserializers() so MHWILDS/RE9 read after the runtime REType size.
+    // Use get_deserializers() so the 0x68 layout reads after the runtime REType size.
     sdk::NativeArray<sdk::DeserializeSequence> deserializers;
 
 #if TDB_VER > 49

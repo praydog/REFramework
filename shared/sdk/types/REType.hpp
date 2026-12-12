@@ -20,7 +20,7 @@ public:
     REFieldList* get_fields() const;
     REClassInfo* get_classInfo() const;
 
-    // Runtime sizeof(REType). 0x60 on most games, 0x68 on MHWILDS/RE9.
+    // Runtime sizeof(REType): 0x60 or 0x68, detected at runtime (see RETypeLayouts.hpp).
     static size_t runtime_size();
 private:
     void*       vtable;             // 0x00
@@ -35,11 +35,11 @@ private:
     uint32_t    size;               // 0x2C — swapped with typeCRC on TDB>=81
     uint32_t    typeCRC;            // 0x30 — swapped with size on TDB>=81
     uint32_t    miscFlags;          // 0x34
-    REType*     super;              // 0x38 — shifted to 0x40 on MHWILDS/RE9
-    REType*     childType;          // 0x40 — shifted to 0x48 on MHWILDS/RE9
-    REType*     chainType;          // 0x48 — shifted to 0x50 on MHWILDS/RE9
-    REFieldList* fields;            // 0x50 — shifted to 0x58 on MHWILDS/RE9
-    REClassInfo* classInfo;         // 0x58 — shifted to 0x60 on MHWILDS/RE9; non-null = managed type
+    REType*     super;              // 0x38 — 0x40 in the 0x68 layout
+    REType*     childType;          // 0x40 — 0x48 in the 0x68 layout
+    REType*     chainType;          // 0x48 — 0x50 in the 0x68 layout
+    REFieldList* fields;            // 0x50 — 0x58 in the 0x68 layout
+    REClassInfo* classInfo;         // 0x58 — 0x60 in the 0x68 layout; non-null = managed type
 };
 static_assert(sizeof(REType) == 0x60);
 #pragma pack(pop)
