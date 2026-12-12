@@ -31,6 +31,7 @@
 #include <dxgi1_2.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -614,6 +615,183 @@ void regression_init_tests() {
     } else {
         S.record("get_params writes out_count 0 for a method without parameters", false, "System.Object.GetType missing");
     }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: the REType layout REFramework reads type info with.
+// ----------------------------------------------------------------------------------------------------------------
+// REType has two layouts: 0x60 (super +0x38, fields +0x50, classInfo +0x58) and 0x68 (each pointer 8 later). The
+// TypeInfo functions read through them: get_type_definition = classInfo, get_parent = super, the reflection property
+// lookup = fields of each type in the super chain. The MH Wilds beta (TDB 81, the release exe's name) is 0x60 and
+// release Wilds is 0x68; a build that picks the layout by game id reads the beta's classInfo as its field list, and
+// the DeltaTime lookup (FreeCam's) crashed the beta. The DeltaTime read runs only when classInfo and super read
+// right: with a wrong layout the field walk goes through a wrong pointer (rule 4), so it records a FAIL instead.
+const char* const RETYPE_LOGGED = "REType layout: REFramework detected the layout and logged it";
+const char* const RETYPE_CLASSINFO = "REType classInfo points back at its type definition";
+const char* const RETYPE_SUPER = "REType super chain of via.Transform: named types, via.Component next, ends in null";
+const char* const RETYPE_DELTATIME = "REType reflection property DeltaTime of a transform the test creates";
+
+// The name of a type info, or nullptr when it isn't readable as one (larger layout, name at +0x20).
+const char* type_info_name(API::TypeInfo* ti) {
+    if (ti == nullptr || ((uintptr_t)ti & 7) != 0 || IsBadReadPtr(ti, 0x68)) {
+        return nullptr;
+    }
+
+    const auto name = ti->get_name();
+    return name != nullptr && !IsBadReadPtr(name, 1) && name[0] != '\0' ? name : nullptr;
+}
+
+// Runs on the game thread once the game is up (from on_pre_application_entry, with api_runtime_tests).
+void regression_retype_tests() {
+    auto& S = g_regression;
+    const auto& api = API::get();
+    const auto tdb = api->tdb();
+
+    // The detection logs one "[REType layout] Detected ..." line, or "[REType layout] Detection failed ..." when it
+    // falls back to the game-id table.
+    {
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::ifstream log{std::filesystem::path{exe}.parent_path() / "re2_framework_log.txt"};
+        std::string line, detected, failed;
+
+        while (std::getline(log, line)) {
+            const auto at = line.find("[REType layout] ");
+            if (at == std::string::npos) continue;
+            if (line.find("Detection failed", at) != std::string::npos) {
+                if (failed.empty()) failed = line.substr(at, 300);
+            } else if (line.find("Detected", at) != std::string::npos) {
+                if (detected.empty()) detected = line.substr(at, 300);
+            }
+        }
+
+        S.record(RETYPE_LOGGED, log.is_open() && failed.empty() && !detected.empty(),
+            !log.is_open() ? "re2_framework_log.txt not readable" : !failed.empty() ? failed : !detected.empty() ? detected
+            : "no \"[REType layout] Detected\" line in re2_framework_log.txt");
+    }
+
+    std::string wrong{};
+    int checked = 0;
+
+    // System.Object's type info is the engine's via.clr.ManagedObject (its classInfo points back at System.Object; seen
+    // in the MH Wilds beta and release): its name is not System.Object's, so only the others' names are compared.
+    for (const auto name : {"System.Object", "System.String", "via.Component", "via.Transform", "via.GameObject"}) {
+        const auto td = tdb->find_type(name);
+        const auto ti = td != nullptr ? td->get_type_info() : nullptr;
+        const auto ti_name = type_info_name(ti);
+        const bool own_name = std::string_view{name} != "System.Object";
+
+        if (ti_name == nullptr || (own_name && std::string_view{ti_name} != name)) {
+            wrong += fmt("%s: type definition %p has no readable type info%s (%p %s); ", name, td,
+                own_name ? " of that name" : "", ti, ti_name != nullptr ? ti_name : "");
+            continue;
+        }
+
+        if (const auto back = ti->get_type_definition(); back != td) {
+            wrong += fmt("%s: classInfo %p, type definition %p; ", name, back, td);
+        }
+
+        ++checked;
+    }
+
+    const bool classinfo_ok = wrong.empty();
+    S.record(RETYPE_CLASSINFO, classinfo_ok, classinfo_ok ? fmt("%d types", checked) : wrong);
+
+    // Every type info in the chain is named; those the TDB has a definition for point back at it. The chain passes
+    // System.Object's type info (via.clr.ManagedObject) on the way to the root.
+    const auto object_t = tdb->find_type("System.Object");
+    const auto object_ti = object_t != nullptr ? object_t->get_type_info() : nullptr;
+    const auto transform_t = tdb->find_type("via.Transform");
+    auto ti = transform_t != nullptr ? transform_t->get_type_info() : nullptr;
+    std::vector<std::string> chain{};
+    std::string why = ti == nullptr ? "via.Transform has no type info" : "";
+    bool ended = false, reached_object = false;
+
+    for (int i = 0; i < 32 && why.empty(); ++i) {
+        const auto name = type_info_name(ti);
+        if (name == nullptr) {
+            why = fmt("element %d (%p) is not a named type info", i, ti);
+            break;
+        }
+
+        chain.push_back(name);
+        reached_object = reached_object || (object_ti != nullptr && ti == object_ti);
+
+        if (const auto td = tdb->find_type(name); td != nullptr && td->get_type_info() == ti && ti->get_type_definition() != td) {
+            why = fmt("%s: classInfo %p, type definition %p", name, ti->get_type_definition(), td);
+            break;
+        }
+
+        const auto parent = ti->get_parent();
+        if (parent == nullptr) {
+            ended = true;
+            break;
+        }
+        if (parent == ti) {
+            why = fmt("%s is its own parent", name);
+            break;
+        }
+        ti = parent;
+    }
+
+    std::string joined{};
+    for (const auto& n : chain) joined += (joined.empty() ? "" : " -> ") + n;
+    if (why.empty() && !ended) why = "no null parent within 32 types";
+    if (why.empty() && (chain.size() < 2 || chain[1] != "via.Component")) why = "via.Component is not via.Transform's parent";
+    if (why.empty() && !reached_object) why = fmt("System.Object's type info (%p) is not in the chain", object_ti);
+
+    const bool super_ok = why.empty();
+    S.record(RETYPE_SUPER, super_ok, super_ok ? joined : why + " (chain: " + joined + ")");
+
+    if (!classinfo_ok || !super_ok) {
+        S.record(RETYPE_DELTATIME, false, "not run: classInfo or super read wrong, so the field walk would read through a wrong pointer");
+        return;
+    }
+
+    const auto desc = transform_t->get_type_info()->get_reflection_property_descriptor("DeltaTime");
+    if (desc == nullptr) {
+        S.record(RETYPE_DELTATIME, false, "no DeltaTime reflection property in via.Transform's chain");
+        return;
+    }
+
+    const auto getter = g_param->sdk->reflection_property->get_getter((REFrameworkReflectionPropertyHandle)desc);
+    const auto scene_manager = api->get_native_singleton("via.SceneManager");
+    const auto scene_manager_t = tdb->find_type("via.SceneManager");
+    const auto get_scene = scene_manager_t != nullptr ? scene_manager_t->find_method("get_CurrentScene") : nullptr;
+    const auto game_object_t = tdb->find_type("via.GameObject");
+    const auto create = game_object_t != nullptr ? game_object_t->find_method("create(System.String, via.Folder)") : nullptr;
+    const auto destroy = game_object_t != nullptr ? game_object_t->find_method("destroy(via.GameObject)") : nullptr;
+
+    if (getter == nullptr || scene_manager == nullptr || get_scene == nullptr || create == nullptr || destroy == nullptr) {
+        S.record(RETYPE_DELTATIME, false, fmt("missing: getter %p, via.SceneManager %p, get_CurrentScene %p, create %p, destroy %p",
+            getter, scene_manager, get_scene, create, destroy));
+        return;
+    }
+
+    const auto scene = (API::ManagedObject*)get_scene->invoke((API::ManagedObject*)scene_manager, std::vector<void*>{}).ptr;
+    const auto folder = scene != nullptr ? (API::ManagedObject*)scene->invoke("get_FirstFolder", {}).ptr : nullptr;
+    const auto go_name = api->create_managed_string_normal("rftest_retype");
+    const auto go = folder != nullptr && go_name != nullptr
+        ? (API::ManagedObject*)create->invoke(nullptr, std::vector<void*>{go_name, folder}).ptr : nullptr;
+
+    if (go == nullptr) {
+        S.record(RETYPE_DELTATIME, false, fmt("could not create a GameObject (scene %p, first folder %p)", scene, folder));
+        return;
+    }
+
+    go->add_ref();
+    const auto transform = (API::ManagedObject*)go->invoke("get_Transform", {}).ptr;
+    float delta = -1.0f;
+
+    if (transform != nullptr) {
+        getter((REFrameworkReflectionPropertyHandle)desc, (REFrameworkManagedObjectHandle)transform, &delta);
+    }
+
+    destroy->invoke(nullptr, std::vector<void*>{go});
+    go->release();
+
+    S.record(RETYPE_DELTATIME, transform != nullptr && std::isfinite(delta) && delta >= 0.0f,
+        transform != nullptr ? fmt("DeltaTime %f", delta) : "the GameObject has no transform");
 }
 
 const char* const REENTRANT_PRESENT = "registering a callback from inside on_present does not deadlock";
@@ -2873,6 +3051,7 @@ void on_pre_update() {
     if (g_runtime_requested) {
         g_runtime_requested = false;
         api_runtime_tests();
+        regression_retype_tests();
         api_hook_install();
     }
 
