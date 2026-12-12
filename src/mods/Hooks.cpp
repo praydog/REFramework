@@ -182,8 +182,9 @@ std::optional<std::string> Hooks::hook_update_transform() {
         { "33 D2 E8 ? ? ? ? B8 01 00 00 00 F0 0F", 3 }, // RE7/RE2/RE3 update to TDB v70/newer games?
         { "0F B6 D1 48 8B CB E8 ? ? ? ? 48 8B 9B ? ? ? ?", 7 }, // RE7
         { "0F B6 D0 48 8B CB E8 ? ? ? ? 48 8B 9B ? ? ? ?", 7 }, // RE7 Demo
-        { "31 D2 41 ? F8 E8 ? ? ? ? EB", 6}, // MHWILDS/TDB74+
-        { "31 D2 41 ? F8 E8 ? ? ? ? B8 01 00 00 00 F0", 6 }, // MHS3/TDB82+ (lock xadd after call)
+        // Wilds Ascendance OBT also matches the EB pattern at an unrelated seven-argument call.
+        { "31 D2 41 ? F8 E8 ? ? ? ? B8 01 00 00 00 F0", 6 }, // Wilds OBT, MHS3 (lock xadd after call)
+        { "31 D2 41 ? F8 E8 ? ? ? ? EB", 6 }, // MHWILDS/TDB74+
     };
 
     uintptr_t update_transform = 0;
