@@ -754,28 +754,23 @@ void regression_retype_tests() {
         return;
     }
 
+    // The GameObject is created without a folder (via.GameObject.create(System.String), as the Object Explorer does):
+    // RE9's via.Scene has no get_FirstFolder, so a folder from the scene can't be had in every game.
     const auto getter = g_param->sdk->reflection_property->get_getter((REFrameworkReflectionPropertyHandle)desc);
-    const auto scene_manager = api->get_native_singleton("via.SceneManager");
-    const auto scene_manager_t = tdb->find_type("via.SceneManager");
-    const auto get_scene = scene_manager_t != nullptr ? scene_manager_t->find_method("get_CurrentScene") : nullptr;
     const auto game_object_t = tdb->find_type("via.GameObject");
-    const auto create = game_object_t != nullptr ? game_object_t->find_method("create(System.String, via.Folder)") : nullptr;
+    const auto create = game_object_t != nullptr ? game_object_t->find_method("create(System.String)") : nullptr;
     const auto destroy = game_object_t != nullptr ? game_object_t->find_method("destroy(via.GameObject)") : nullptr;
 
-    if (getter == nullptr || scene_manager == nullptr || get_scene == nullptr || create == nullptr || destroy == nullptr) {
-        S.record(RETYPE_DELTATIME, false, fmt("missing: getter %p, via.SceneManager %p, get_CurrentScene %p, create %p, destroy %p",
-            getter, scene_manager, get_scene, create, destroy));
+    if (getter == nullptr || create == nullptr || destroy == nullptr) {
+        S.record(RETYPE_DELTATIME, false, fmt("missing: getter %p, create %p, destroy %p", getter, create, destroy));
         return;
     }
 
-    const auto scene = (API::ManagedObject*)get_scene->invoke((API::ManagedObject*)scene_manager, std::vector<void*>{}).ptr;
-    const auto folder = scene != nullptr ? (API::ManagedObject*)scene->invoke("get_FirstFolder", {}).ptr : nullptr;
     const auto go_name = api->create_managed_string_normal("rftest_retype");
-    const auto go = folder != nullptr && go_name != nullptr
-        ? (API::ManagedObject*)create->invoke(nullptr, std::vector<void*>{go_name, folder}).ptr : nullptr;
+    const auto go = go_name != nullptr ? (API::ManagedObject*)create->invoke(nullptr, std::vector<void*>{go_name}).ptr : nullptr;
 
     if (go == nullptr) {
-        S.record(RETYPE_DELTATIME, false, fmt("could not create a GameObject (scene %p, first folder %p)", scene, folder));
+        S.record(RETYPE_DELTATIME, false, fmt("could not create a GameObject (name string %p)", go_name));
         return;
     }
 
