@@ -358,13 +358,12 @@ void FreeCam::on_pre_application_entry(void* entry, const char* name, size_t has
 
         // TDB >= 81: reset the camera's first joint here, before LockScene's transform job, never in on_update_transform.
         // via.Joint's setters mark the camera's transform for the engine's transform update. During the job the engine
-        // marks it without queueing it (MH Wilds beta), so a reset from on_update_transform left the camera marked and
-        // never updated again, also after FreeCam was turned off. Reset here, the camera is updated in this frame's job,
-        // which also calls on_update_transform for it.
+        // marks it without queueing it (MH Wilds beta, DD2, Onimusha WotS), so a reset from on_update_transform left the
+        // camera marked and never updated again, also after FreeCam was turned off. Reset here, the camera is updated in
+        // this frame's job, which also calls on_update_transform for it.
         const auto& gi = sdk::GameIdentity::get();
 
-        // TODO: Get rid of this hacky workaround for onimusha, not sure whats happening here yet.
-        if (m_camera != nullptr && !m_first_time && gi.tdb_ver() >= 81 && !gi.is_onimusha_wots() && !gi.is_dd2()) {
+        if (m_camera != nullptr && !m_first_time && gi.tdb_ver() >= 81) {
             const auto game_object = m_camera->get_game_object();
             const auto transform = game_object != nullptr ? game_object->get_transform() : nullptr;
             const auto joint = transform != nullptr ? utility::re_transform::get_joint(*transform, 0) : nullptr;
