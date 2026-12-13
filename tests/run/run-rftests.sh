@@ -190,6 +190,12 @@ if has regression; then
   cp "$TESTS/lua/rftest_regression.lua" "$RF/autorun/"
   if [ -f "$PLUGINDIR/rftest_loadlib.dll" ]; then cp "$PLUGINDIR/rftest_loadlib.dll" "$RF/data/rftest_loadlib.dll"
   else echo "warning: $PLUGINDIR/rftest_loadlib.dll not found; the package.loadlib tests will FAIL"; fi
+  # The FreeCam tests press these keys through tests/plugin's rftest_post_key: F13 toggles FreeCam, F14 moves the
+  # camera up. restore puts the config back.
+  for kv in FreeCam_ToggleKey_V2=124 FreeCam_MoveUpKey_V2=125; do
+    { [ -f "$GAME/re2_fw_config.txt" ] && grep -v "^${kv%%=*}=" "$GAME/re2_fw_config.txt"; echo "$kv"; } > "$WORK/config.new"
+    mv "$WORK/config.new" "$GAME/re2_fw_config.txt"
+  done
 fi
 has plugin && cp "$PLUGINDIR/rftest_plugin.dll" "$RF/plugins/rftest_plugin.dll"
 if has csharp; then

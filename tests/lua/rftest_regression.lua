@@ -1544,6 +1544,169 @@ do
 end
 
 -------------------------------------------------------------------------------------------------------------------
+-- FreeCam (src/mods/FreeCam.cpp) moves the primary camera from REFramework's UpdateTransform hook. The tests switch it
+-- on and off and move it up with the keys the runner binds in re2_fw_config.txt (FreeCam_ToggleKey_V2 = F13,
+-- FreeCam_MoveUpKey_V2 = F14), pressed through tests/plugin's rftest_post_key: a WM_KEYDOWN/WM_KEYUP posted to the
+-- game's window reaches REFramework's keyboard state as a real key does. The camera goes through the hook only when the
+-- engine updates its transform, which at some title screens it never does: the tests make the engine update it each
+-- frame themselves, setting its position before the scene update (re.on_pre_application_entry("UpdateBehavior")).
+-- Positions are read from via.Transform.get_WorldMatrix, which only the engine's transform update (and FreeCam)
+-- writes; get_Position of a root transform reads back what set_Position wrote.
+-- MH Wilds beta: the camera stopped moving after FreeCam's first frames, also after FreeCam was turned off.
+-------------------------------------------------------------------------------------------------------------------
+do
+    local VK_F13, VK_F14 = 0x7C, 0x7D
+    local CAMERA_BOUND, HOLD_FRAMES, MOVE_FRAMES, FOLLOW_FRAMES = 400, 20, 60, 30
+    local cam -- { tr = the primary camera's transform, hits = its hook_update callbacks }
+    local drive -- nil: leave the camera alone; true: set its position to the one it has; a Vector3f: set that one
+    local moved -- nil while the movement test runs; then true, or the reason it stopped early
+
+    re.on_pre_application_entry("UpdateBehavior", function()
+        if cam == nil or drive == nil then return end
+        cam.tr:call("set_Position", drive == true and cam.tr:call("get_Position") or drive)
+    end)
+
+    -- The camera's position right before the scene's transform update (LockScene runs it): the one the test set, or the
+    -- one the game gave it after that. The MH Wilds beta's title camera puts its own position back every frame between
+    -- LateUpdateBehavior and LockScene, so the world position follows that one, not the test's.
+    re.on_pre_application_entry("LockScene", function()
+        if cam == nil or drive == nil then return end
+        cam.lock_pos = cam.tr:call("get_Position")
+    end)
+
+    local function world_position()
+        local t = cam.tr:call("get_WorldMatrix")[3]
+        return Vector3f.new(t.x, t.y, t.z)
+    end
+    local function world_up()
+        local u = cam.tr:call("get_WorldMatrix")[1]
+        return Vector3f.new(u.x, u.y, u.z)
+    end
+    local function dist(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 + (a.z - b.z) ^ 2) end
+    local function fmt3(v) return string.format("(%.4f, %.4f, %.4f)", v.x, v.y, v.z) end
+
+    local function find_camera()
+        local c = sdk.get_primary_camera()
+        local go = c and c:call("get_GameObject")
+        local tr = go and go:call("get_Transform")
+        if tr == nil then return false end
+        tr:add_ref()
+        cam = { tr = tr, hits = 0 }
+        tr:hook_update(function() cam.hits = cam.hits + 1 end)
+        return true
+    end
+
+    local function post_key(vk, down)
+        local ok, why = rftest_post_key(vk, down)
+        if not ok then error(string.format("rftest_post_key(0x%X, %s): %s", vk, tostring(down), tostring(why)), 0) end
+    end
+
+    -- Steps by frame from `start`: FreeCam on (F13), HOLD_FRAMES without a key (FreeCam holds the camera still), then
+    -- MOVE_FRAMES with F14 held (the camera moves up, along its own up axis, every frame), then F14 up and FreeCam off.
+    local s = {}
+    S:frame_test("FreeCam moves the camera's world position every frame while its move key is held", function(frame)
+        if s.start == nil then
+            if rftest_post_key == nil then
+                moved = "rftest_post_key is missing"
+                H.truthy(false, "rftest_post_key (registered by tests/plugin's rftest_plugin.dll)")
+            end
+            if cam == nil and not find_camera() then
+                if frame >= CAMERA_BOUND then
+                    moved = "no primary camera"
+                    H.truthy(false, "a primary camera with a transform within " .. CAMERA_BOUND .. " frames")
+                end
+                return false
+            end
+            drive = true
+            s.start = frame + 5
+            return false
+        end
+        local t = frame - s.start
+        local last = 5 + HOLD_FRAMES + MOVE_FRAMES
+        if s.err == nil and t <= last then
+            local ok, err = pcall(function()
+                if t == 0 then s.hits0 = cam.hits; post_key(VK_F13, true)
+                elseif t == 3 then post_key(VK_F13, false)
+                elseif t == 5 then s.held_from = world_position(); s.held_changes = 0; s.prev = s.held_from
+                elseif t > 5 and t <= 5 + HOLD_FRAMES then
+                    local p = world_position()
+                    if dist(p, s.prev) > 0 then s.held_changes = s.held_changes + 1 end
+                    s.prev = p
+                    if t == 5 + HOLD_FRAMES then s.move_from = p; s.up = world_up(); s.moves = 0; post_key(VK_F14, true) end
+                elseif t > 5 + HOLD_FRAMES then
+                    local p = world_position()
+                    if dist(p, s.prev) > 0 then s.moves = s.moves + 1; s.last_move = t - 5 - HOLD_FRAMES end
+                    s.prev = p
+                end
+            end)
+            if not ok then s.err = tostring(err) end
+            if ok and t < last then return false end
+        end
+        -- Move key up and FreeCam off (F13 held 3 frames) before any assertion, so the follow test starts with
+        -- FreeCam off whatever happened here.
+        if s.off == nil then
+            s.off = frame
+            pcall(post_key, VK_F14, false)
+            pcall(post_key, VK_F13, true)
+            return false
+        end
+        if frame < s.off + 3 then return false end
+        pcall(post_key, VK_F13, false)
+        if frame < s.off + 6 then return false end
+        drive = nil
+        moved = s.err or true
+        if s.err then error(s.err, 0) end
+        local p = s.prev
+        local d = Vector3f.new(p.x - s.move_from.x, p.y - s.move_from.y, p.z - s.move_from.z)
+        local along_up = d.x * s.up.x + d.y * s.up.y + d.z * s.up.z
+        local detail = string.format("camera's hook_update callbacks since FreeCam was turned on %d; world position "
+            .. "changed in %d of %d frames without a key, then in %d of %d frames with the move key held (last at frame "
+            .. "%s), from %s to %s (%.4f along the camera's up axis)", cam.hits - s.hits0, s.held_changes, HOLD_FRAMES,
+            s.moves, MOVE_FRAMES, tostring(s.last_move), fmt3(s.move_from), fmt3(p), along_up)
+        H.eq(s.held_changes, 0, "frames the camera moved while FreeCam held it without a key (" .. detail .. ")")
+        H.truthy(s.moves >= MOVE_FRAMES * 3 // 4, "the camera moved in most frames with the move key held (" .. detail .. ")")
+        H.truthy(along_up > 0 and along_up >= 0.9 * dist(p, s.move_from), "the camera moved along its up axis (" .. detail .. ")")
+        return detail
+    end)
+
+    -- After FreeCam is turned off, the test moves the camera itself, one step a frame: the engine must update the
+    -- transform again (its hook_update callback runs), and its world position must be the position the camera had when
+    -- the update ran (the test's, or the game's when the game puts its own back), not one FreeCam left behind.
+    local f = {}
+    S:frame_test("the camera's transform is updated again after FreeCam is turned off", function(frame)
+        if moved == nil then return false end
+        if moved ~= true then H.truthy(false, "the FreeCam movement test ran its sequence (" .. tostring(moved) .. ")") end
+        if f.base == nil then
+            f.base, f.hits0, f.matches, f.step, f.first = world_position(), cam.hits, 0, 0, frame
+            f.want = Vector3f.new(f.base.x, f.base.y + 0.01, f.base.z)
+            drive = f.want
+            cam.lock_pos = nil
+            return false
+        end
+        local p, lock = world_position(), cam.lock_pos
+        cam.lock_pos = nil
+        if lock ~= nil and dist(p, lock) < 1e-3 then f.matches = f.matches + 1 end
+        f.step = f.step + 1
+        f.last, f.last_lock = p, lock
+        if f.step < FOLLOW_FRAMES then
+            f.want = Vector3f.new(f.base.x, f.base.y + 0.01 * (f.step + 1), f.base.z)
+            drive = f.want
+            return false
+        end
+        drive = f.base
+        if frame < f.first + FOLLOW_FRAMES + 2 then return false end
+        drive = nil
+        local detail = string.format("over %d frames: camera's hook_update callbacks %d, world position at the camera's "
+            .. "position before the transform update in %d frames (last: set %s, before the update %s, world %s)",
+            FOLLOW_FRAMES, cam.hits - f.hits0, f.matches, fmt3(f.want), f.last_lock and fmt3(f.last_lock) or "not read",
+            fmt3(f.last))
+        H.truthy(cam.hits - f.hits0 >= FOLLOW_FRAMES - 5, "the engine updated the camera's transform (" .. detail .. ")")
+        H.truthy(f.matches >= FOLLOW_FRAMES - 5, "the camera's world position followed its position (" .. detail .. ")")
+        return detail
+    end)
+end
+
+-------------------------------------------------------------------------------------------------------------------
 -- draw.sphere / draw.capsule when the camera's up vector can't be found. get_camera_up() looks up the camera's
 -- GameObject, its transform, the transform's joints and the first joint, and has to give up (the shape isn't drawn)
 -- when one of them is null. It wrote `std::nullopt;` without `return`, so it went on with the null.

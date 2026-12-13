@@ -2394,6 +2394,27 @@ int rftest_engine_call_faults(lua_State* L) {
     return 1;
 }
 
+// rftest_post_key(virtual_key, down) for the Lua regression suite's FreeCam tests: posts WM_KEYDOWN (down true) or
+// WM_KEYUP for the key to the game's window (the OutputWindow of the renderer data's swap chain), where REFramework's
+// window hook (REFramework::on_message) records it in the keyboard state mods read, as it does a real key press.
+// Returns true, or false and the reason.
+int rftest_post_key(lua_State* L) {
+    const auto vk = (WPARAM)luaL_checkinteger(L, 1);
+    const auto down = lua_toboolean(L, 2) != 0;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+    if (swapchain == nullptr || FAILED(swapchain->GetDesc(&desc)) || desc.OutputWindow == nullptr) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, "no game window (renderer data's swap chain)");
+        return 2;
+    }
+    const auto scan = (LPARAM)MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC) << 16;
+    const auto posted = PostMessageW(desc.OutputWindow, down ? WM_KEYDOWN : WM_KEYUP, vk, down ? (scan | 1) : (scan | 1 | (3LL << 30)));
+    lua_pushboolean(L, posted != FALSE);
+    lua_pushstring(L, posted != FALSE ? "posted" : fmt("PostMessageW failed, error %lu", GetLastError()).c_str());
+    return 2;
+}
+
 void on_lua_state_created(lua_State* L) {
     ++g_lua_created;
     // This runs the plugin's own copy of Lua (build.bat compiles dependencies/lua/src) on REFramework's state, and an
@@ -2405,6 +2426,7 @@ void on_lua_state_created(lua_State* L) {
     lua_register(L, "rftest_poke", rftest_poke);
     lua_register(L, "rftest_fault_in_engine_call", rftest_fault_in_engine_call);
     lua_register(L, "rftest_engine_call_faults", rftest_engine_call_faults);
+    lua_register(L, "rftest_post_key", rftest_post_key);
     lua_register(L, "rftest_two_states_request", l_ts_request);
     lua_register(L, "rftest_two_states_begin", l_ts_begin);
     lua_register(L, "rftest_two_states_main", l_ts_main);

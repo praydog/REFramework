@@ -205,6 +205,11 @@ function Install-Suites {
         Copy-Item -LiteralPath (Join-Path $TestsDir 'csharp\rftest_csharp.cs') -Destination $source -Force
     }
 
+    # The regression suite's FreeCam tests press these keys through tests/plugin's rftest_post_key: F13 toggles FreeCam,
+    # F14 moves the camera up. Uninstall puts the config back.
+    if ($Suites -contains 'regression') {
+        Set-ConfigValues @{ 'FreeCam_ToggleKey_V2' = '124'; 'FreeCam_MoveUpKey_V2' = '125' }
+    }
     if ($Scenario -eq 'MalformedConfig') {
         Set-ConfigValues @{ 'REFrameworkConfig_MenuKey_V2' = 'abc'; 'ScriptRunner_GarbageCollectionBudget' = '777.000000' }
     }

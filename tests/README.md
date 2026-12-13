@@ -197,6 +197,11 @@ The regression suites are meant to fail on such builds, and they do so safely wh
 - The plugin's REType layout tests read `DeltaTime` only when classInfo and the super chain read right. With the
   wrong REType layout (the MH Wilds beta on builds that chose the layout by game id) the reflection property lookup
   walks a type definition as a field list and crashes the game, so the test records a FAIL instead.
+- The Lua regression tests for FreeCam switch it on and off and move the camera with F13 and F14: the runners bind
+  them in `re2_fw_config.txt` (`FreeCam_ToggleKey_V2`, `FreeCam_MoveUpKey_V2`; put back at uninstall), and the
+  plugin's `rftest_post_key` posts the key presses to the game's window, so both need the `plugin` suite installed.
+  The MH Wilds beta's camera stopped being updated after FreeCam's first frames and stayed frozen after FreeCam was
+  turned off, for the rest of the session; no other test depends on where the camera is.
 
 ## Other tools
 
