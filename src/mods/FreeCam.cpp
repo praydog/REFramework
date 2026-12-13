@@ -335,16 +335,11 @@ void FreeCam::on_update_transform(RETransform* transform) {
     transform->get_position() = m_last_camera_matrix[3];
 
     // IDK!!!
+    // TDB >= 81 resets the joint through via.Joint's setters, before the transform update (on_pre_application_entry).
     if (gi.tdb_ver() < 81) {
         if (joint != nullptr) {
             joint->posOffset = Vector4f{};
             *(Vector4f*)&joint->anglesOffset = Vector4f{0.0f, 0.00f, 0.0f, 1.0f};
-        }
-    } else {
-        // TODO: Get rid of this hacky workaround for onimusha, not sure whats happening here yet.
-        if (joint != nullptr && !gi.is_onimusha_wots() && !gi.is_dd2()) {
-            sdk::set_joint_local_rotation(joint, glm::quat{1.0f, 0.0f, 0.0f, 0.0f});
-            sdk::set_joint_local_position(joint, Vector4f{});
         }
     }
 }
@@ -360,6 +355,25 @@ void FreeCam::on_pre_application_entry(void* entry, const char* name, size_t has
         }
 
         m_camera = sdk::get_primary_camera();
+
+        // TDB >= 81: reset the camera's first joint here, before LockScene's transform job, never in on_update_transform.
+        // via.Joint's setters mark the camera's transform for the engine's transform update. During the job the engine
+        // marks it without queueing it (MH Wilds beta), so a reset from on_update_transform left the camera marked and
+        // never updated again, also after FreeCam was turned off. Reset here, the camera is updated in this frame's job,
+        // which also calls on_update_transform for it.
+        const auto& gi = sdk::GameIdentity::get();
+
+        // TODO: Get rid of this hacky workaround for onimusha, not sure whats happening here yet.
+        if (m_camera != nullptr && !m_first_time && gi.tdb_ver() >= 81 && !gi.is_onimusha_wots() && !gi.is_dd2()) {
+            const auto game_object = m_camera->get_game_object();
+            const auto transform = game_object != nullptr ? game_object->get_transform() : nullptr;
+            const auto joint = transform != nullptr ? utility::re_transform::get_joint(*transform, 0) : nullptr;
+
+            if (joint != nullptr) {
+                sdk::set_joint_local_rotation(joint, glm::quat{1.0f, 0.0f, 0.0f, 0.0f});
+                sdk::set_joint_local_position(joint, Vector4f{});
+            }
+        }
 
         if (sdk::GameIdentity::get().is_re4()) {
             if (m_disable_movement->value()) {
