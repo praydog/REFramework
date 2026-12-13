@@ -20,7 +20,7 @@ param(
     # Aliases or app ids from games.json. Default: every installed game.
     [string[]] $Games,
     [string[]] $Suites = @('api', 'regression', 'plugin'),
-    [ValidateSet('Normal', 'MalformedConfig')] [string] $Scenario = 'Normal',
+    [ValidateSet('Normal', 'MalformedConfig', 'UnicodeFileNames', 'UnicodeScriptName', 'UnicodeFontName', 'UnicodePluginName')] [string] $Scenario = 'Normal',
     # REFramework build (dinput8.dll) to test. Default: local.json "build", else what each game already has.
     [string] $Build,
     [string] $CSharpBin,

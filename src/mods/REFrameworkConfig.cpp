@@ -1,4 +1,5 @@
 #include "../REFramework.hpp"
+#include "utility/String.hpp"
 
 #include "REFrameworkConfig.hpp"
 
@@ -19,7 +20,13 @@ std::optional<std::string> REFrameworkConfig::on_initialize() {
         if (fs::is_regular_file(entry)) {
             const auto ext = entry.path().extension();
             if (ext == ".otf" || ext == ".ttf") {
-                fonts.push_back(entry.path().filename().string());
+                // Fonts are listed, saved and loaded by their ANSI code page names; path::string() throws for a name
+                // that has no mapping there, which stopped REFramework's initialization (#1916). Skip such a font.
+                try {
+                    fonts.push_back(entry.path().filename().string());
+                } catch (const std::system_error&) {
+                    spdlog::error("[REFrameworkConfig] Skipping font {}: its name has characters the ANSI code page can't represent", utility::narrow(entry.path().wstring()));
+                }
             }
         }
     }

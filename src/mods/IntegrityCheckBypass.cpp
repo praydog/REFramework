@@ -1298,9 +1298,14 @@ int IntegrityCheckBypass::scan_patch_files_count() {
     std::smatch match;
     int highest_patch_num = -1;
 
-    for (const auto& entry : std::filesystem::directory_iterator(exe_dir)) {
-        if (entry.is_regular_file()) {
-            const auto filename = entry.path().filename().string();
+    // The non-throwing overloads and a UTF-8 name: this runs on the startup thread, and an exception here ends the game
+    // (#1916). path::string() converts to the ANSI code page and throws for a name that has no mapping in it.
+    std::error_code ec{};
+    for (auto it = std::filesystem::directory_iterator(exe_dir, ec); !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec{};
+        if (entry.is_regular_file(entry_ec)) {
+            const auto filename = utility::narrow(entry.path().filename().wstring());
             if (std::regex_match(filename, match, pattern)) {
                 try {
                     const int patch_num = std::stoi(match[1].str());
@@ -1310,7 +1315,13 @@ int IntegrityCheckBypass::scan_patch_files_count() {
                     spdlog::warn("[IntegrityCheckBypass]: Failed to parse patch number from {}: {}", filename, e.what());
                 }
             }
+        } else if (entry_ec) {
+            spdlog::error("[IntegrityCheckBypass]: Skipping {}: {}", utility::narrow(entry.path().wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[IntegrityCheckBypass]: Could not scan {}: {}", utility::narrow(exe_dir.wstring()), ec.message());
     }
 
     if (highest_patch_num >= 0) {
@@ -2878,11 +2889,21 @@ int IntegrityCheckBypass::cache_and_count_custom_pak_in_directory() {
     }
 
     // Iterate through the directory (recursively), and cache paths of all .pak files
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(pak_dir_fs_path)) {
-        if (entry.is_regular_file() && entry.path().extension() == PAK_EXTENSION_NAME) {
+    // Non-throwing and UTF-8, like scan_patch_files_count: this runs from it, on the startup thread (#1916).
+    std::error_code ec{};
+    for (auto it = std::filesystem::recursive_directory_iterator(pak_dir_fs_path, ec); !ec && it != std::filesystem::recursive_directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec{};
+        if (entry.is_regular_file(entry_ec) && entry.path().extension() == PAK_EXTENSION_NAME) {
             m_custom_pak_in_directory_paths.push_back(entry.path());
-            spdlog::info("[IntegrityCheckBypass]: Cached custom pak with name: {} at path: {}", entry.path().filename().string(), utility::narrow(entry.path().wstring()));
+            spdlog::info("[IntegrityCheckBypass]: Cached custom pak with name: {} at path: {}", utility::narrow(entry.path().filename().wstring()), utility::narrow(entry.path().wstring()));
+        } else if (entry_ec) {
+            spdlog::error("[IntegrityCheckBypass]: Skipping {}: {}", utility::narrow(entry.path().wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[IntegrityCheckBypass]: Could not scan {}: {}", utility::narrow(pak_dir_fs_path.wstring()), ec.message());
     }
 
     spdlog::info("[IntegrityCheckBypass]: Finished caching custom pak paths. Total count: {}", m_custom_pak_in_directory_paths.size());

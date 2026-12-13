@@ -1564,6 +1564,15 @@ void ScriptRunner::reset_scripts() {
         auto&& path = entry.path();
 
         if (path.has_extension() && path.extension() == ".lua") {
+            // Scripts are run and listed by their ANSI code page names; path::string() throws for a name that has no
+            // mapping there, which crashed the game here (#1916). Such a script can't be loaded: skip it.
+            try {
+                (void)path.string();
+            } catch (const std::system_error&) {
+                spdlog::error("[ScriptRunner] Skipping {}: its name has characters the ANSI code page can't represent", utility::narrow(path.wstring()));
+                continue;
+            }
+
             if (!m_loaded_scripts_map.contains(path.filename().string())) {
                 m_loaded_scripts_map.emplace(path.filename().string(), true);
             }

@@ -30,6 +30,13 @@ Scenarios:
   MalformedConfig  Also writes a non-numeric value for a numeric key (REFrameworkConfig_MenuKey_V2=abc) and a sentinel
                    (ScriptRunner_GarbageCollectionBudget=777) to the config first. REFramework must start anyway
                    (the suites produce results) and keep the sentinel (regression for kananlib Config::get).
+  UnicodeFileNames Also puts a file named outside every ANSI code page (an emoji and CJK) next to the game, for the
+                   whole run. REFramework's startup scan of the game folder must not stop the game (the suites
+                   produce results; regression for GitHub #1916, where path::string() threw on such a name).
+  UnicodeScriptName  The same name for a Lua script in reframework\autorun: REFramework must skip it, not crash.
+  UnicodeFontName    The same name for a font in reframework\fonts: REFramework must still initialize.
+  UnicodePluginName  The same kind of name for a DLL in reframework\plugins that is not a plugin, sorted before
+                   rftest_plugin.dll: REFramework must skip it and still load the plugins after it.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tests\run\Run-RFTests.ps1 -Game re2 -Build C:\builds\dinput8.dll
@@ -47,7 +54,7 @@ param(
     # The game's install folder, instead of -Game.
     [string] $GameDir,
     [ValidateSet('Run', 'Install', 'Wait', 'Collect', 'Uninstall')] [string] $Action = 'Run',
-    [ValidateSet('Normal', 'MalformedConfig')] [string] $Scenario = 'Normal',
+    [ValidateSet('Normal', 'MalformedConfig', 'UnicodeFileNames', 'UnicodeScriptName', 'UnicodeFontName', 'UnicodePluginName')] [string] $Scenario = 'Normal',
     [string[]] $Suites = @('api', 'regression', 'plugin'),
     # REFramework build (dinput8.dll) to install for the run. Default: local.json "build", else the game's own.
     [string] $Build,
@@ -100,6 +107,15 @@ $LuaDir = Join-Path $TestsDir 'lua'
 $State = Join-Path $GameDir 'rftest-state'
 $RootFiles = 're2_fw_config.txt', 're2_framework_log.txt', 're2_framework_log.prev.txt', 'ref_ui.ini',
     'reframework_accessed_files.txt', 'reframework_loose_files.txt', 'reframework_faulty_files.txt', 'reframework_crash.dmp'
+# -Scenario Unicode*: no ANSI code page has U+1F600, and the Western ones have no CJK either. Built from code points
+# because this script is ASCII. Install creates the scenario's file (and notes that in $State), Uninstall removes it.
+$UnicodeName = [char]::ConvertFromUtf32(0x1F600) + [char]0x65E5 + [char]0x672C
+$UnicodeEntry = @{
+    UnicodeFileNames = Join-Path $GameDir "rftest_$UnicodeName.txt"
+    UnicodeScriptName = Join-Path $Autorun "rftest_$UnicodeName.lua"
+    UnicodeFontName = Join-Path $Rf "fonts\rftest_$UnicodeName.ttf"
+    UnicodePluginName = Join-Path $Plugins "rftest_a$UnicodeName.dll"
+}[$Scenario]
 $CSharpPluginFiles = 'REFramework.NET.dll', 'REFramework.NET.runtimeconfig.json', 'Ijwhost.dll'
 $CSharpDependencyFiles = 'AssemblyGenerator.dll', 'REFCoreDeps.dll', 'Microsoft.CodeAnalysis.CSharp.dll', 'Microsoft.CodeAnalysis.dll',
     'Hexa.NET.ImGui.dll', 'HexaGen.Runtime.dll'
@@ -213,6 +229,11 @@ function Install-Suites {
     if ($Scenario -eq 'MalformedConfig') {
         Set-ConfigValues @{ 'REFrameworkConfig_MenuKey_V2' = 'abc'; 'ScriptRunner_GarbageCollectionBudget' = '777.000000' }
     }
+    if ($UnicodeEntry -and -not (Test-Path -LiteralPath $UnicodeEntry)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -LiteralPath $UnicodeEntry) | Out-Null
+        [IO.File]::WriteAllText($UnicodeEntry, "rftest -Scenario ${Scenario}: only the name matters`n")
+        Set-Content -LiteralPath (Join-Path $State 'unicode-entry-created.txt') -Value ''
+    }
     Write-Host "installed suites ($($Suites -join ', '), scenario $Scenario) into $Rf"
 }
 
@@ -260,6 +281,7 @@ function Uninstall-Suites {
     }
     # Builds without the rooted-path fix write here (see tests/lua/rftest_regression.lua).
     if (-not (Test-Path -LiteralPath (Join-Path $State 'rftest_escape-existed.txt'))) { Remove-Item -LiteralPath (Join-Path (Get-Item -LiteralPath $GameDir).Root.FullName 'rftest_escape') -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath (Join-Path $State 'unicode-entry-created.txt')) { Remove-Item -LiteralPath $UnicodeEntry -Force -ErrorAction SilentlyContinue }
     Restore-RFBuild -GameDir $GameDir
     Remove-Item -LiteralPath $State -Recurse -Force
     Write-Host "removed suites from $Rf"
@@ -369,6 +391,13 @@ function Get-Summary {
         $ok = $budget -and ([double]$budget.Matches[0].Groups[1].Value -eq 777)
         $rows += [pscustomobject]@{ Suite = 'config'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "GarbageCollectionBudget: $($budget.Line)" }
         if (-not $ok) { $failed += "config: malformed REFrameworkConfig_MenuKey_V2 lost later settings ($($budget.Line))" }
+    }
+    if ($UnicodeEntry) {
+        # The check itself is that the suites produced results. This row makes sure the file was there for the run:
+        # without it, results would prove nothing.
+        $ok = Test-Path -LiteralPath $UnicodeEntry
+        $rows += [pscustomobject]@{ Suite = 'unicode'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "$(Split-Path -Leaf (Split-Path -LiteralPath $UnicodeEntry)) entry present: $ok" }
+        if (-not $ok) { $failed += "unicode: the file with a non-ANSI name ($Scenario) was not there during the run" }
     }
     $crash = Get-CrashNote
     if ($crash) { $failed += $crash }

@@ -719,6 +719,16 @@ void PluginLoader::early_init() try {
         auto&& path = entry.path();
 
         if (path.has_extension() && path.extension() == ".dll") {
+            // Plugins are logged and kept by their ANSI code page names; path::string() throws for a name that has no
+            // mapping there, which ended plugin loading here (#1916). Skip such a plugin and load the others.
+            try {
+                (void)path.string();
+            } catch (const std::system_error&) {
+                spdlog::error("[PluginLoader] Skipping {}: its name has characters the ANSI code page can't represent", utility::narrow(path.wstring()));
+                m_plugin_load_errors.emplace(utility::narrow(path.stem().wstring()), "Not loaded: its name has characters the ANSI code page can't represent");
+                continue;
+            }
+
             auto module = LoadLibraryW(path.operator std::wstring().c_str());
 
             if (module == nullptr) {
