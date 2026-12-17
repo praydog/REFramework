@@ -870,13 +870,32 @@ void HookManager::remove(sdk::REMethodDefinition* fn, HookId id) {
                 spdlog::info("[HookManager] Removing VT method hook ID {} from '{}'", id, fn->get_name());
 
                 auto& hook_fn = search->second;
-                auto& cbs = hook_fn->cbs;
-                std::scoped_lock _{hook->mux};
-                std::unique_lock access_lock{hook_fn->access_mux};
-                cbs.erase(std::remove_if(cbs.begin(), cbs.end(), [id](const HookCallback& cb) { return cb.id == id; }), cbs.end());
+                bool no_callbacks_left = false;
 
-                if (cbs.empty()) {
-                    queued_vtable_deletions.push_back(it.first);
+                {
+                    auto& cbs = hook_fn->cbs;
+                    std::scoped_lock _{hook->mux};
+                    std::unique_lock access_lock{hook_fn->access_mux};
+                    cbs.erase(std::remove_if(cbs.begin(), cbs.end(), [id](const HookCallback& cb) { return cb.id == id; }), cbs.end());
+                    no_callbacks_left = cbs.empty();
+                }
+
+                if (no_callbacks_left) {
+                    // Restore this method's original vtable slot and drop only this method's HookedFn. Other methods
+                    // hooked on the same object keep theirs; the whole HookedVTable goes only when none are left.
+                    const auto vtable_index = fn->get_virtual_index();
+
+                    if (vtable_index >= 0) {
+                        if (void* original = hook->vtable_hook->get_original<void*>(static_cast<uint32_t>(vtable_index)); original != nullptr) {
+                            hook->vtable_hook->hook_method(static_cast<uint32_t>(vtable_index), original);
+                        }
+                    }
+
+                    hook->hooked_fns.erase(search);
+
+                    if (hook->hooked_fns.empty()) {
+                        queued_vtable_deletions.push_back(it.first);
+                    }
                 }
             }
         }
