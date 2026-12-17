@@ -79,6 +79,8 @@ void LooseFileLoader::on_draw_ui() {
         m_seen_files.clear();
         m_cache_hits = 0;
         m_uncached_hits = 0;
+        // Also invalidates the per-thread copies in handle_path(); they can't be cleared from here.
+        m_existence_cache_generation.fetch_add(1, std::memory_order_relaxed);
     };
 
     if (m_enabled->draw("Enable Loose File Loader")) {
@@ -377,9 +379,19 @@ bool LooseFileLoader::handle_path(const wchar_t* path, size_t hash) {
             // Intended to get rid of mutex usage which can be a bottleneck
             static thread_local std::unordered_set<size_t> files_on_disk_local{};
             static thread_local std::unordered_set<size_t> seen_files_local{};
+            static thread_local uint32_t local_cache_generation{0};
 
             {
-                // No need to lock a mutex as these are thread_local
+                // No need to lock a mutex as these are thread_local.
+                // clear_existence_cache() bumps the generation; drop thread-local sets from the previous generation.
+                const auto cache_generation = m_existence_cache_generation.load(std::memory_order_relaxed);
+
+                if (local_cache_generation != cache_generation) {
+                    files_on_disk_local.clear();
+                    seen_files_local.clear();
+                    local_cache_generation = cache_generation;
+                }
+
                 exists_on_disk = files_on_disk_local.contains(hash);
                 exists_in_cache = exists_on_disk || seen_files_local.contains(hash);
             }
