@@ -1569,10 +1569,15 @@ void ScriptRunner::reset_scripts() {
 
     m_main_state->lua().registry()["package_path"] = package_path;
 
-    for (auto&& entry : std::filesystem::directory_iterator{autorun_path}) {
+    // Non-throwing overloads: an entry that can't be read (e.g. a link whose target is denied) would otherwise throw
+    // out of script loading; skip it and load the other scripts.
+    std::error_code ec{};
+    for (auto it = std::filesystem::directory_iterator(autorun_path, ec); !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
         auto&& path = entry.path();
+        std::error_code entry_ec{};
 
-        if (path.has_extension() && path.extension() == ".lua") {
+        if (entry.is_regular_file(entry_ec) && path.has_extension() && path.extension() == ".lua") {
             // Scripts are run and listed by their ANSI code page names; path::string() throws for a name that has no
             // mapping there, which crashed the game here (#1916). Such a script can't be loaded: skip it.
             try {
@@ -1592,7 +1597,13 @@ void ScriptRunner::reset_scripts() {
             }
 
             m_known_scripts.emplace_back(path.filename().string());
+        } else if (entry_ec) {
+            spdlog::error("[ScriptRunner] Skipping {}: {}", utility::narrow(path.wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[ScriptRunner] Could not scan autorun directory {}: {}", utility::narrow(autorun_path.wstring()), ec.message());
     }
 
     std::sort(m_known_scripts.begin(), m_known_scripts.end());
