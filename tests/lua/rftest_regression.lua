@@ -652,6 +652,33 @@ do
         return string.format("released array destroyed %d frames after release()", frame - 1)
     end)
 
+    -- REFramework runs its BeginRendering dispatch inside an engine frame (#1910). On the first frame after start-up
+    -- that dispatch also initializes the plugins, loads the scripts and makes their first re.on_frame call. The frame's
+    -- live validation runs on that first open: one enter/leave pair must move the VM's global frame count by exactly
+    -- +1/-1. When another thread moved the count during the pair, the whole dispatch ran without a frame
+    -- (reframework#106; seen in SF6, DD2, RE9 and the MH Wilds beta), so this script's load and its first re.on_frame
+    -- call ran outside one, and the engine destroyed an object at its last release at once there (the release test
+    -- below then reads count 0). The thread's reference count and the VM's global frame count, read as the fault test
+    -- below reads them, at this script's load and in its first re.on_frame call: inside a frame both are at least 1.
+    -- Game-agnostic, unlike the release test (games without SetValue skip it).
+    local function frame_counters()
+        if rftest_peek == nil then return nil, nil end
+        local ctx = sdk.to_int64(sdk.get_thread_context())
+        local vm = rftest_peek(ctx + 0x58)
+        return s32(rftest_peek(ctx + 0x78, 4)), vm ~= nil and s32(rftest_peek(vm + 0x458, 4)) or nil
+    end
+    local load_rc, load_count = frame_counters()
+    S:frame_test("a script's load and its first re.on_frame call run inside an engine frame", function(frame)
+        H.truthy(rftest_peek, "rftest_peek (registered by tests/plugin's rftest_plugin.dll)")
+        local rc, count = frame_counters()
+        local detail = string.format("at load: thread reference count %s, VM global frame count %s; first re.on_frame "
+            .. "call (frame %d): %s, %s", tostring(load_rc), tostring(load_count), frame, tostring(rc), tostring(count))
+        H.eq(frame, 1, "frame of the first call (" .. detail .. ")")
+        H.truthy(load_rc ~= nil and load_rc >= 1 and load_count ~= nil and load_count >= 1, "at load inside a frame (" .. detail .. ")")
+        H.truthy(rc ~= nil and rc >= 1 and count ~= nil and count >= 1, "first re.on_frame call inside a frame (" .. detail .. ")")
+        return detail
+    end)
+
     -- The same last release made by the engine itself, inside a method a script calls from re.on_frame (issue #1910).
     -- System.Array.SetValue stores a new array into a kept array: the engine's add_ref makes the new array and its page
     -- global. SetValue(nil) at that index is the engine's release, 1 -> 0. Inside the engine's update scopes that

@@ -2496,6 +2496,12 @@ const char* const MF_DEFERRED = "an object the engine releases on a plugin-owned
 const char* const MF_CONTROL = "an object the engine releases on a plugin-owned thread outside a managed frame is destroyed at once when no thread holds a frame (control)";
 const char* const MF_LOCALS = "an object a plugin-owned thread creates inside begin/end_managed_frame that nothing holds is collected at the frame's end";
 const char* const MF_EXCEPTION = "a managed exception left pending on a plugin-owned thread inside begin/end_managed_frame is handled at the frame's end";
+// REFramework initializes the plugins in its first BeginRendering dispatch after start-up, inside the engine frame it
+// opens there (#1910). That first open runs the frame's live validation; when another thread moved the VM's global
+// frame count during its enter/leave pair, the whole dispatch ran without a frame (reframework#106), and with it
+// reframework_plugin_initialize. Read there: the thread's reference count and the VM's count, both at least 1 inside
+// a frame.
+const char* const PI_FRAME = "reframework_plugin_initialize runs inside an engine frame";
 
 // The thread context's pending managed exception: the object at +0x50 (ReClass UnkThreadContextObject), its pointer at
 // +0x18, as VMContext::has_exception reads it.
@@ -3344,6 +3350,10 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
     api_init_tests();
     api_init_hook_install();
     regression_init_tests();
+    {
+        const auto c = read_frame_counters(param->sdk->functions->get_vm_context());
+        g_regression.record(PI_FRAME, c.read && c.reference_count >= 1 && c.vm_count >= 1, c.str());
+    }
 
     const auto f = param->functions;
     g_api.record("register callbacks", f->on_present(on_present) && f->on_lua_state_created(on_lua_state_created) &&
