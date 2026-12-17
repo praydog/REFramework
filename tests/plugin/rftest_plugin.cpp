@@ -637,6 +637,7 @@ void regression_init_tests() {
 //   job entry: +0x00 its JobSet, +0x08 function, +0x10 context (first argument), +0x18 argument.
 const char* const JOB_RECYCLED = "job validation: a job in a reused job entry never runs the function of the job the entry held before";
 const char* const JOB_RESTORED = "job validation: a job whose function the integrity check replaced still runs its own function";
+const char* const JOB_SAME_DATA = "job validation: a replaced job runs its own function, not that of another job with the same JobSet, context and argument";
 
 enum class EngineJobSetKind : uint8_t { Counted = 0, SingleJob = 3 };
 
@@ -678,9 +679,15 @@ void job_a(void* ctx, void* arg) {
     g_job_a_calls.push_back({ctx, arg});
 }
 
-int g_ctx_a{}, g_arg_a{}, g_ctx_b{}, g_arg_b{}, g_ctx_c{}, g_arg_c{};
-EngineJobSet g_recycled_set{}, g_restored_set{};
-EngineJob g_recycled_job{}, g_restored_job{};
+std::vector<JobCall> g_job_c_calls{};
+
+void job_c(void* ctx, void* arg) {
+    g_job_c_calls.push_back({ctx, arg});
+}
+
+int g_ctx_a{}, g_arg_a{}, g_ctx_b{}, g_arg_b{}, g_ctx_c{}, g_arg_c{}, g_ctx_d{}, g_arg_d{};
+EngineJobSet g_recycled_set{}, g_restored_set{}, g_same_data_set{};
+EngineJob g_recycled_job{}, g_restored_job{}, g_same_data_job_a{}, g_same_data_job_c{};
 
 using RunJobSet = void (*)(EngineJobSet*);
 
@@ -728,6 +735,7 @@ void regression_job_validation_tests() {
         const auto why = fmt("REFramework validates job functions from TDB 82 on (immediate_patch_re9); this game is TDB %u", tdb_version);
         S.set(JOB_RECYCLED, "SKIP", why);
         S.set(JOB_RESTORED, "SKIP", why);
+        S.set(JOB_SAME_DATA, "SKIP", why);
         return;
     }
 
@@ -735,6 +743,7 @@ void regression_job_validation_tests() {
     if (run == nullptr) {
         S.record(JOB_RECYCLED, false, "the engine's run-a-JobSet function was not found");
         S.record(JOB_RESTORED, false, "the engine's run-a-JobSet function was not found");
+        S.record(JOB_SAME_DATA, false, "the engine's run-a-JobSet function was not found");
         return;
     }
 
@@ -752,6 +761,7 @@ void regression_job_validation_tests() {
                                          : fmt("REFramework's hook is not on the run-a-JobSet call site %p (bytes after it: %02X %02X)", site, site[4], site[5]);
         S.record(JOB_RECYCLED, false, why);
         S.record(JOB_RESTORED, false, why);
+        S.record(JOB_SAME_DATA, false, why);
         return;
     }
 
@@ -808,6 +818,29 @@ void regression_job_validation_tests() {
         S.record(JOB_RESTORED, ran_first && ran_second && with_c == 2 && g_job_a_calls.size() == 2,
             fmt("runs returned %d/%d; job A ran %zu time(s), %zu with its own context and argument (expected 2)", ran_first,
                 ran_second, g_job_a_calls.size(), with_c));
+    }
+
+    // Control (passes on master on purpose): one JobSet runs two jobs with the same context and argument but different
+    // functions, as the game does (a title-screen run of WotS saw one (JobSet, context, argument) run several functions,
+    // in several entries). The integrity check replaces the second job's function with UD2. It must get its own
+    // function back, not the first job's: the job's data alone does not tell which function it runs.
+    {
+        g_job_a_calls.clear();
+        g_job_c_calls.clear();
+        g_same_data_set.jobs[0] = &g_same_data_job_a;
+        g_same_data_set.jobs[1] = &g_same_data_job_c;
+        g_same_data_set.job_count = 2;
+        g_same_data_set.kind = EngineJobSetKind::Counted;
+        g_same_data_job_a = {&g_same_data_set, job_a, &g_ctx_d, &g_arg_d, nullptr};
+        g_same_data_job_c = {&g_same_data_set, job_c, &g_ctx_d, &g_arg_d, nullptr};
+        const auto ran_first = run_job_set(run, &g_same_data_set);
+
+        g_same_data_job_c.func = (void (*)(void*, void*))&g_ud2_job[0];
+        const auto ran_second = run_job_set(run, &g_same_data_set);
+
+        S.record(JOB_SAME_DATA, ran_first && ran_second && g_job_a_calls.size() == 2 && g_job_c_calls.size() == 2,
+            fmt("runs returned %d/%d; job A ran %zu time(s) (expected 2), job C ran %zu time(s) (expected 2)", ran_first,
+                ran_second, g_job_a_calls.size(), g_job_c_calls.size()));
     }
 }
 
