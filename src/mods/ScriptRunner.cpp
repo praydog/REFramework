@@ -569,16 +569,24 @@ void ScriptState::on_draw_ui() {
 
 void ScriptState::on_update_transform(RETransform* transform) {
     try {
-        if (m_on_update_transform_fns.empty()) {
+        if (!m_has_update_transform_fns.load(std::memory_order_relaxed)) {
             return;
         }
-        if (m_on_update_transform_fns.find(transform) != m_on_update_transform_fns.end()) {
-            std::scoped_lock _{m_execution_mutex};
-            // Transform updates run on the engine's worker threads, outside its update scopes; as in
-            // on_pre_application_entry, the callback runs inside an engine frame (#1910).
-            sdk::VMContext::ScopedManagedFrame managed_frame{};
-            handle_protected_result(m_on_update_transform_fns[transform](transform));
+
+        std::scoped_lock _{m_execution_mutex};
+
+        // add_update_transform() writes the map under m_execution_mutex (its callers hold the state lock), so the
+        // lookup has to be under the same lock: hooks/delegates can call hook_update() while worker threads run this.
+        auto it = m_on_update_transform_fns.find(transform);
+
+        if (it == m_on_update_transform_fns.end()) {
+            return;
         }
+
+        // Transform updates run on the engine's worker threads, outside its update scopes; as in
+        // on_pre_application_entry, the callback runs inside an engine frame (#1910).
+        sdk::VMContext::ScopedManagedFrame managed_frame{};
+        handle_protected_result(it->second(transform));
     } catch (const std::exception& e) {
         ScriptRunner::get()->spew_error(e.what());
     } catch (...) {
@@ -824,6 +832,7 @@ void ScriptState::add_vtable(::REManagedObject* obj, sdk::REMethodDefinition* fn
 void ScriptState::add_update_transform(RETransform* transform, sol::protected_function fn) {
     ScriptRunner::get()->on_add_update_transform();
     m_on_update_transform_fns[transform] = fn;
+    m_has_update_transform_fns = true;
 }
 
 void ScriptState::install_hooks() {
@@ -1390,7 +1399,7 @@ void ScriptRunner::on_draw_ui() {
 }
 
 void ScriptRunner::on_update_transform(RETransform* transform) {
-    if (!m_has_any_transform_updates) {
+    if (!m_has_any_transform_updates.load(std::memory_order_relaxed)) {
         return;
     }
 
