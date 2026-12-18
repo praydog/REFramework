@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -288,6 +289,21 @@ public class RfTestCsharp {
         return detail;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static object[] MakeTempAddArgs(TypeDefinition vec3, out WeakReference<REFrameworkNET.ValueType> wr) {
+        var a = new REFrameworkNET.ValueType(vec3);
+        WriteF(Addr(a), 1.0f); WriteF(Addr(a) + 4, 2.0f); WriteF(Addr(a) + 8, 3.0f);
+        wr = new WeakReference<REFrameworkNET.ValueType>(a);
+        var b = new REFrameworkNET.ValueType(vec3);
+        WriteF(Addr(b), 4.0f); WriteF(Addr(b) + 4, 5.0f); WriteF(Addr(b) + 8, 6.0f);
+        return new object[] { a, b };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static InvokeRet InvokeAddWithTempArgs(Method add, TypeDefinition vec3, out WeakReference<REFrameworkNET.ValueType> wr) {
+        return add.Invoke(null, MakeTempAddArgs(vec3, out wr));
+    }
+
     static void RunTests() {
         var tdb = TDB.Get();
 
@@ -486,6 +502,43 @@ public class RfTestCsharp {
 
         PrimitiveArgumentTests();
         NumberArgumentTests();
+
+        // ValueType arguments are passed to m_method->invoke() as raw pointers in args2[].
+        // Without keeping args alive across m_method->invoke(), Release JIT can treat args as dead
+        // after reading args->Length, letting GC collect a temporary ValueType while native code
+        // is still reading its buffer.
+        Test("ValueType argument stays alive during native Method.Invoke", () => {
+            var vec3 = Type("via.vec3");
+            var add = Find("via.vec3", "op_Addition(via.vec3, via.vec3)");
+            WeakReference<REFrameworkNET.ValueType> tracked = null;
+            bool fired = false;
+            bool aliveInHook = false;
+
+            add.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_arg_lifetime") return PreHookResult.Continue;
+                fired = true;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                aliveInHook = tracked != null && tracked.TryGetTarget(out REFrameworkNET.ValueType unused);
+                // If already collected, skip the original so native code does not read freed memory.
+                return aliveInHook ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+
+            t_armed = "vt_arg_lifetime";
+            InvokeRet r;
+            try {
+                r = InvokeAddWithTempArgs(add, vec3, out tracked);
+            } finally {
+                t_armed = null;
+            }
+
+            Check(fired, "pre-hook on via.vec3.op_Addition fired");
+            Check(aliveInHook, "temporary ValueType argument was collected by GC while Method.Invoke was still running");
+            var x = BitConverter.ToSingle(BitConverter.GetBytes(r.DWord), 0);
+            Eq(x, 5.0f, "op_Addition result x");
+            return "ValueType argument stayed rooted across forced GC inside native invoke";
+        });
     }
 
     // ---------------------------------------------------------------------------------------------------------------
