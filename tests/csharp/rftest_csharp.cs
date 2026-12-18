@@ -149,6 +149,9 @@ public class RfTestCsharp {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
             Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
+            Record(StrongFinalizeTest, "FAIL", "pending: waiting for the other tests");
+            Record(ReleasedFinalizeTest, "FAIL", "pending: waiting for the other tests");
+            Record(GoneFinalizeTest, "FAIL", "pending: waiting for the other tests");
             Record(WeakFinalizeTest, "FAIL", "pending: waiting for other tests before testing released ManagedObject finalization");
         }
         try {
@@ -231,6 +234,155 @@ public class RfTestCsharp {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------------------------
+    // Finalizing a wrapper. A ManagedObject that holds no engine reference (the wrapper of a local, or one whose
+    // reference was released) has nothing to release when .NET finalizes it, and its object may be gone by then: the
+    // engine frees a local when it collects locals and an object at its last release. If that memory went back to
+    // Windows, a read of the object on the finalizer thread kills the game (the SF6 crash this was found by). Whether and
+    // when the engine returns memory depends on the game (RE4 keeps even 16 MiB arrays in its own heap; SF6 maps the range
+    // again within a frame), so the crash test doesn't wait for the engine: it makes the wrapper of a local whose memory
+    // is its own. It copies a new local's header (type pointer and negative count) into a page it commits itself, gets the
+    // wrapper REFramework.NET makes for that address (a local's: weak, holds nothing), then decommits the page, keeping
+    // the range reserved so nothing else can map it. A read of the object now faults every time, in every game. It records
+    // a FAIL first, so a build that reads leaves that FAIL. The two controls (they pass on the build before the fix too)
+    // check that a wrapper which holds a reference still gives it back exactly once. The steps run one after another from
+    // the UpdateBehavior callback, after every other test.
+    // ---------------------------------------------------------------------------------------------------------------
+    const string StrongFinalizeTest = "finalizing a wrapper that holds a reference releases it exactly once";
+    const string ReleasedFinalizeTest = "finalizing a wrapper whose reference was released does not release again";
+    const string GoneFinalizeTest = "finalizing the wrapper of a local whose memory is gone does not read it";
+
+    enum FinalizeStep { Controls, Gone, Released }
+    static readonly FinalizeStep[] s_finalizeOrder = { FinalizeStep.Controls, FinalizeStep.Gone, FinalizeStep.Released };
+    static int s_finalizeIndex;
+    static readonly List<object> s_finalizeKeep = new();
+    static ManagedObject s_goneObj;
+
+    static void StepFinalizeTests() {
+        if (s_finalizeIndex >= s_finalizeOrder.Length) return;
+        bool done = true;
+        switch (s_finalizeOrder[s_finalizeIndex]) {
+            case FinalizeStep.Controls:
+                Test(StrongFinalizeTest, StrongFinalize);
+                Test(ReleasedFinalizeTest, ReleasedFinalize);
+                Write();
+                break;
+            case FinalizeStep.Gone:
+                GoneFinalize();
+                break;
+            default:
+                StepWeakFinalizeTest();
+                done = s_weakStage >= 2;
+                break;
+        }
+        if (done) s_finalizeIndex++;
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+    [DllImport("kernel32.dll")]
+    static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+    const uint MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_DECOMMIT = 0x4000, MEM_RELEASE = 0x8000, PAGE_READWRITE = 0x04;
+    const int PageBytes = 0x1000;
+    const int HeaderBytes = 0x10; // type pointer at +0, reference count at +8: all a local's wrapper reads
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static WeakReference<ManagedObject> Drop(ref ManagedObject o) {
+        var wr = new WeakReference<ManagedObject>(o);
+        o = null;
+        return wr;
+    }
+
+    // A second wrapper of a global object: ManagedObject.FromAddress makes a cached one, which takes its own reference.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static WeakReference<ManagedObject> SecondWrapper(ManagedObject first, bool release, out int held, out int released) {
+        var b = ManagedObject.FromAddress(first.GetAddress());
+        Check(b != null && !ReferenceEquals(b, first), "FromAddress made a second wrapper");
+        held = first.GetReferenceCount();
+        if (release) b.ReleaseIfGlobalized();
+        released = first.GetReferenceCount();
+        return new WeakReference<ManagedObject>(b);
+    }
+
+    static ManagedObject GlobalArray(out int local) {
+        var a = Type("System.Object").CreateManagedArray(4);
+        Check(a != null, "CreateManagedArray(System.Object, 4) returned null");
+        local = a.GetReferenceCount();
+        a.Globalize();
+        s_finalizeKeep.Add(a); // stays referenced for good: its own finalizer never runs
+        return a;
+    }
+
+    // Control: the finalizer of a wrapper that holds a reference gives it back, once.
+    static string StrongFinalize() {
+        var a = GlobalArray(out var local);
+        var start = a.GetReferenceCount();
+        var wr = SecondWrapper(a, false, out var held, out var unchanged);
+        ForceFinalization();
+        var after = a.GetReferenceCount();
+        var detail = $"count {local} when made, {start} once Globalized, {held} with a second wrapper, {after} after that wrapper was finalized";
+        Check(local < 0, "the new array is a local (" + detail + ")");
+        Eq(start, 1, "count once Globalized (" + detail + ")");
+        Eq(held, 2, "count with the second wrapper (" + detail + ")");
+        Check(!wr.TryGetTarget(out ManagedObject unused), "the second wrapper was finalized (" + detail + ")");
+        Eq(after, 1, "count after the finalizer (2: it kept the reference; 0: it released one it did not hold; " + detail + ")");
+        return detail;
+    }
+
+    // Control: ReleaseIfGlobalized gave the reference back; the finalizer must not release a second time.
+    static string ReleasedFinalize() {
+        var a = GlobalArray(out var local);
+        var start = a.GetReferenceCount();
+        var wr = SecondWrapper(a, true, out var held, out var released);
+        ForceFinalization();
+        var after = a.GetReferenceCount();
+        var detail = $"count {local} when made, {start} once Globalized, {held} with a second wrapper, {released} after its " +
+            $"ReleaseIfGlobalized, {after} after that wrapper was finalized";
+        Eq(start, 1, "count once Globalized (" + detail + ")");
+        Eq(held, 2, "count with the second wrapper (" + detail + ")");
+        Eq(released, 1, "count after ReleaseIfGlobalized (" + detail + ")");
+        Check(!wr.TryGetTarget(out ManagedObject unused), "the second wrapper was finalized (" + detail + ")");
+        Eq(after, 1, "count after the finalizer (0: it released again; " + detail + ")");
+        return detail;
+    }
+
+    // The wrapper of a local whose memory is gone (see the section comment).
+    static void GoneFinalize() {
+        IntPtr page = IntPtr.Zero;
+        try {
+            var real = Type("System.Object").CreateManagedArray(1);
+            Check(real != null, "CreateManagedArray(System.Object, 1) returned null");
+            s_finalizeKeep.Add(real); // its own wrapper is never finalized
+            var realCount = real.GetReferenceCount();
+            page = VirtualAlloc(IntPtr.Zero, (UIntPtr)PageBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            Check(page != IntPtr.Zero, "VirtualAlloc of a page failed");
+            var header = new byte[HeaderBytes];
+            Marshal.Copy((IntPtr)(long)real.GetAddress(), header, 0, HeaderBytes);
+            Marshal.Copy(header, 0, page, HeaderBytes);
+            s_goneObj = ManagedObject.FromAddress((ulong)(long)page);
+            var made = $"new local count {realCount}; copy at 0x{(long)page:X}";
+            Check(realCount < 0, "the new array is a local (" + made + ")");
+            Check(s_goneObj != null, "FromAddress took the copy for a managed object (" + made + ")");
+            Check(!ReferenceEquals(s_goneObj, real) && s_goneObj.GetAddress() == (ulong)(long)page, "FromAddress made a wrapper for the copy (" + made + ")");
+            var count = s_goneObj.GetReferenceCount();
+            made += $", its wrapper's count {count}";
+            Check(count < 0, "the copy's wrapper sees a local (" + made + ")");
+            Check(VirtualFree(page, (UIntPtr)PageBytes, MEM_DECOMMIT), "decommitting the page failed (" + made + ")");
+            Record(GoneFinalizeTest, "FAIL", $"pending: {made}; page decommitted; finalizing its wrapper (crashed?)");
+            Write();
+            var wr = Drop(ref s_goneObj);
+            ForceFinalization();
+            Check(!wr.TryGetTarget(out ManagedObject unused), "the wrapper was not finalized (" + made + ")");
+            Record(GoneFinalizeTest, "PASS", made + "; page decommitted; its wrapper finalized");
+        } catch (Exception e) {
+            if (s_goneObj != null) s_finalizeKeep.Add(s_goneObj); // never finalized
+            s_goneObj = null;
+            Record(GoneFinalizeTest, "FAIL", e.Message);
+        }
+        if (page != IntPtr.Zero) VirtualFree(page, UIntPtr.Zero, MEM_RELEASE);
+        Write();
+    }
+
     [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
     public static void OnUpdateBehavior() {
         if (Volatile.Read(ref s_weakStage) >= 2) return;
@@ -249,7 +401,7 @@ public class RfTestCsharp {
 
         bool ready;
         lock (s_lock) ready = s_finished && s_mainDone && s_frameDone;
-        if (ready) StepWeakFinalizeTest();
+        if (ready) StepFinalizeTests();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
