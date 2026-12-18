@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -25,6 +26,22 @@ public class RfTestCsharp {
     static bool s_finished;
 
     const string CallbackTest = "Callback(UpdateBehavior, Pre) fires";
+    const string WeakFinalizeTest = "finalizing a released ManagedObject does not read unmapped native memory";
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MEMORY_BASIC_INFORMATION {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public ushort PartitionId;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern UIntPtr VirtualQuery(IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, UIntPtr dwLength);
 
     static string ResultsPath() {
         var game = Path.GetDirectoryName(Environment.ProcessPath);
@@ -120,6 +137,11 @@ public class RfTestCsharp {
     // Main writes the results with the callback test pending; the callback writes them again once it has run 30
     // times. A results file never misses tests: the callback writes only after Main has finished.
     static bool s_mainDone;
+    static bool s_frameDone;
+    static int s_weakStage;
+    static int s_weakFrames;
+    static ulong s_weakAddr;
+    static ManagedObject s_weakObj;
 
     [PluginEntryPoint]
     public static void Main() {
@@ -127,6 +149,7 @@ public class RfTestCsharp {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
             Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
+            Record(WeakFinalizeTest, "FAIL", "pending: waiting for other tests before testing released ManagedObject finalization");
         }
         try {
             RunTests();
@@ -138,16 +161,93 @@ public class RfTestCsharp {
         Write();
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static WeakReference<ManagedObject> DropWeakObject() {
+        var wr = new WeakReference<ManagedObject>(s_weakObj);
+        s_weakObj = null;
+        return wr;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void ForceFinalization() {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+    }
+
+    static void StepWeakFinalizeTest() {
+        if (s_weakStage == 0) {
+            // Allocate a large array (> engine small-object page threshold) so RE Engine backs it with its own
+            // VirtualAlloc region that is unmapped cleanly when its deferred last release drains.
+            s_weakObj = Type("System.Byte").CreateManagedArray(16 * 1024 * 1024);
+            if (s_weakObj == null) {
+                s_weakStage = 2;
+                Record(WeakFinalizeTest, "FAIL", "CreateManagedArray(System.Byte, 16 MiB) returned null");
+                Write();
+                return;
+            }
+            s_weakObj.Globalize();
+            s_weakAddr = s_weakObj.GetAddress();
+            s_weakObj.ReleaseIfGlobalized(); // sets m_weak = true and queues RE Engine's deferred release
+            s_weakFrames = 0;
+            s_weakStage = 1;
+            return;
+        }
+
+        if (s_weakStage == 1) {
+            var queried = VirtualQuery((IntPtr)(long)s_weakAddr, out var mbi, (UIntPtr)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>());
+            // MEM_COMMIT == 0x1000, PAGE_NOACCESS == 0x01, PAGE_GUARD == 0x100
+            bool unmapped = queried == UIntPtr.Zero || mbi.State != 0x1000u || (mbi.Protect & 0xFFu) == 0x01u || (mbi.Protect & 0x100u) != 0u;
+            if (unmapped) {
+                s_weakStage = 2;
+                Record(WeakFinalizeTest, "FAIL",
+                    $"pending: 16 MiB array at 0x{s_weakAddr:X} unmapped (state=0x{mbi.State:X}, protect=0x{mbi.Protect:X}) after {s_weakFrames} frames; " +
+                    "finalizing dropped wrapper (crashed?)");
+                Write();
+
+                try {
+                    var wr = DropWeakObject();
+                    ForceFinalization();
+                    Check(!wr.TryGetTarget(out ManagedObject unused), "released ManagedObject wrapper was not finalized by GC");
+                    Record(WeakFinalizeTest, "PASS",
+                        $"16 MiB array at 0x{s_weakAddr:X} unmapped (state=0x{mbi.State:X}) after {s_weakFrames} frames; " +
+                        "GC finalization completed without reading freed memory");
+                } catch (Exception e) {
+                    Record(WeakFinalizeTest, "FAIL", e.Message);
+                }
+                Write();
+                return;
+            }
+
+            if (++s_weakFrames >= 120) {
+                s_weakStage = 2;
+                s_weakObj = null;
+                Record(WeakFinalizeTest, "FAIL",
+                    $"16 MiB array at 0x{s_weakAddr:X} remained mapped (state=0x{mbi.State:X}, protect=0x{mbi.Protect:X}, region=0x{(ulong)mbi.RegionSize:X}) after {s_weakFrames} frames");
+                Write();
+            }
+        }
+    }
+
     [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
     public static void OnUpdateBehavior() {
-        if (Volatile.Read(ref s_finished) || Interlocked.Increment(ref s_updates) < 30) return;
-        lock (s_lock) {
-            if (s_finished) return;
-            s_finished = true;
-            Record(CallbackTest, "PASS", $"{s_updates} calls");
-            if (!s_mainDone) return;
+        if (Volatile.Read(ref s_weakStage) >= 2) return;
+
+        if (!Volatile.Read(ref s_finished)) {
+            if (Interlocked.Increment(ref s_updates) < 30) return;
+            lock (s_lock) {
+                if (!s_finished) {
+                    s_finished = true;
+                    Record(CallbackTest, "PASS", $"{s_updates} calls");
+                    if (s_mainDone) Write();
+                }
+            }
+            return;
         }
-        Write();
+
+        bool ready;
+        lock (s_lock) ready = s_finished && s_mainDone && s_frameDone;
+        if (ready) StepWeakFinalizeTest();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -180,6 +280,7 @@ public class RfTestCsharp {
             Record(name, status, detail);
         }
         lock (s_lock) {
+            s_frameDone = true;
             if (!s_mainDone) return;
         }
         Write();
