@@ -37,6 +37,12 @@ Scenarios:
   UnicodeFontName    The same name for a font in reframework\fonts: REFramework must still initialize.
   UnicodePluginName  The same kind of name for a DLL in reframework\plugins that is not a plugin, sorted before
                    rftest_plugin.dll: REFramework must skip it and still load the plugins after it.
+  DeniedFontLink     A symbolic link in reframework\fonts whose target the user may not read (a file in a folder of
+                   the runner's with a deny entry for the current user): REFramework must still initialize.
+  DeniedScriptLink   The same link in reframework\autorun, named like a script: the other scripts must still load.
+  DeniedPluginLink   The same link in reframework\plugins, named like a DLL that sorts before rftest_plugin.dll: the
+                   plugins after it must still load.
+                   The Denied* scenarios create a symbolic link: run them elevated or with Developer Mode on.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tests\run\Run-RFTests.ps1 -Game re2 -Build C:\builds\dinput8.dll
@@ -54,7 +60,8 @@ param(
     # The game's install folder, instead of -Game.
     [string] $GameDir,
     [ValidateSet('Run', 'Install', 'Wait', 'Collect', 'Uninstall')] [string] $Action = 'Run',
-    [ValidateSet('Normal', 'MalformedConfig', 'UnicodeFileNames', 'UnicodeScriptName', 'UnicodeFontName', 'UnicodePluginName')] [string] $Scenario = 'Normal',
+    [ValidateSet('Normal', 'MalformedConfig', 'UnicodeFileNames', 'UnicodeScriptName', 'UnicodeFontName', 'UnicodePluginName',
+        'DeniedFontLink', 'DeniedScriptLink', 'DeniedPluginLink')] [string] $Scenario = 'Normal',
     [string[]] $Suites = @('api', 'regression', 'plugin'),
     # REFramework build (dinput8.dll) to install for the run. Default: local.json "build", else the game's own.
     [string] $Build,
@@ -116,6 +123,14 @@ $UnicodeEntry = @{
     UnicodeFontName = Join-Path $Rf "fonts\rftest_$UnicodeName.ttf"
     UnicodePluginName = Join-Path $Plugins "rftest_a$UnicodeName.dll"
 }[$Scenario]
+# -Scenario Denied*: a symbolic link to a file in $State\denied, a folder the current user is denied listing, reading
+# and traversing. Install creates both (and notes that in $State), Uninstall removes the link, the deny entry and the folder.
+$DeniedLink = @{
+    DeniedFontLink = Join-Path $Rf 'fonts\rftest_denied.ttf'
+    DeniedScriptLink = Join-Path $Autorun 'rftest_denied.lua'
+    DeniedPluginLink = Join-Path $Plugins 'rftest_a_denied.dll'
+}[$Scenario]
+$DeniedDir = Join-Path $State 'denied'
 $CSharpPluginFiles = 'REFramework.NET.dll', 'REFramework.NET.runtimeconfig.json', 'Ijwhost.dll'
 $CSharpDependencyFiles = 'AssemblyGenerator.dll', 'REFCoreDeps.dll', 'Microsoft.CodeAnalysis.CSharp.dll', 'Microsoft.CodeAnalysis.dll',
     'Hexa.NET.ImGui.dll', 'HexaGen.Runtime.dll'
@@ -234,6 +249,15 @@ function Install-Suites {
         [IO.File]::WriteAllText($UnicodeEntry, "rftest -Scenario ${Scenario}: only the name matters`n")
         Set-Content -LiteralPath (Join-Path $State 'unicode-entry-created.txt') -Value ''
     }
+    if ($DeniedLink -and -not (Test-Path -LiteralPath $DeniedLink)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -LiteralPath $DeniedLink), $DeniedDir | Out-Null
+        $target = Join-Path $DeniedDir 'target.bin'
+        [IO.File]::WriteAllText($target, "rftest -Scenario ${Scenario}: the link's target, which the game may not read`n")
+        New-Item -ItemType SymbolicLink -Path $DeniedLink -Target $target | Out-Null
+        Set-Content -LiteralPath (Join-Path $State 'denied-link-created.txt') -Value ''
+        & icacls $DeniedDir /deny "$($env:USERNAME):(OI)(CI)(RD,RA,REA,X)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls could not deny $env:USERNAME access to $DeniedDir" }
+    }
     Write-Host "installed suites ($($Suites -join ', '), scenario $Scenario) into $Rf"
 }
 
@@ -257,6 +281,12 @@ function Uninstall-Suites {
             Move-Item -LiteralPath $generated -Destination $kept
         } catch { Write-Warning "could not keep the reference assemblies: $_" }
     }
+    # The Denied* link first (only the link, never its target), then the deny entry, so the folder can go with $State.
+    if (Test-Path -LiteralPath (Join-Path $State 'denied-link-created.txt')) {
+        $link = Get-Item -LiteralPath $DeniedLink -Force -ErrorAction SilentlyContinue
+        if ($link -and $link.LinkType -eq 'SymbolicLink') { $link.Delete() }
+    }
+    if (Test-Path -LiteralPath $DeniedDir) { & icacls $DeniedDir /remove:d $env:USERNAME /T | Out-Null }
     # A file or folder can stay in use for a moment after the game exits; retry, and name whatever still can't go.
     $new = @()
     for ($try = 0; $try -lt 5; ++$try) {
@@ -398,6 +428,16 @@ function Get-Summary {
         $ok = Test-Path -LiteralPath $UnicodeEntry
         $rows += [pscustomobject]@{ Suite = 'unicode'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "$(Split-Path -Leaf (Split-Path -LiteralPath $UnicodeEntry)) entry present: $ok" }
         if (-not $ok) { $failed += "unicode: the file with a non-ANSI name ($Scenario) was not there during the run" }
+    }
+    if ($DeniedLink) {
+        # As for unicode: the suites producing results is the check; this row makes sure the link was there and its
+        # target unreadable for the run.
+        $link = Get-Item -LiteralPath $DeniedLink -Force -ErrorAction SilentlyContinue
+        $denied = $false
+        try { [void][IO.File]::ReadAllBytes($DeniedLink) } catch [UnauthorizedAccessException] { $denied = $true } catch { }
+        $ok = $link -and $link.LinkType -eq 'SymbolicLink' -and $denied
+        $rows += [pscustomobject]@{ Suite = 'denied'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "$(Split-Path -Leaf (Split-Path -LiteralPath $DeniedLink)) link present: $([bool]$link), target denied: $denied" }
+        if (-not $ok) { $failed += "denied: the link with an unreadable target ($Scenario) was not there during the run" }
     }
     $crash = Get-CrashNote
     if ($crash) { $failed += $crash }
