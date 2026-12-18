@@ -934,86 +934,90 @@ static std::shared_mutex g_runtime_type_mtx{};
             fake_obj.holder = &holder;
             holder.t = this;
 
-            return get_type_method->call<::REManagedObject*>(sdk::get_thread_context(), &fake_obj);
+            return get_type_method->call_safe<::REManagedObject*>(sdk::get_thread_context(), &fake_obj);
         }
 
         return nullptr;
     }
 
-    auto context = sdk::get_thread_context();
-    auto current_domain = get_current_domain_func->call<REManagedObject*>(context, nullptr);
+    try {
+        auto context = sdk::get_thread_context();
+        auto current_domain = get_current_domain_func->call_safe<REManagedObject*>(context, nullptr);
 
-    if (current_domain == nullptr) {
-        return nullptr;
-    }
-
-    auto assemblies = get_assemblies_func->call<sdk::SystemArray*>(context, current_domain);
-
-    if (assemblies == nullptr) {
-        return nullptr;
-    }
-
-    const auto assembly_count = assemblies->get_size();
-    const auto managed_string = sdk::VM::create_managed_string(utility::widen(this->get_full_name()));
-
-    for (auto i = 0; i < assembly_count; ++i) {
-        auto assembly = (REManagedObject*)assemblies->get_element(i);
-
-        if (assembly == nullptr) {
-            continue;
+        if (current_domain == nullptr) {
+            return nullptr;
         }
 
-        if (get_assembly_type_func != nullptr) {
-            auto type = get_assembly_type_func->call<REManagedObject*>(context, assembly, managed_string);
+        auto assemblies = get_assemblies_func->call_safe<sdk::SystemArray*>(context, current_domain);
 
-            if (type != nullptr) {
-                std::unique_lock _{g_runtime_type_mtx};
-                g_runtime_type_map[this] = type;
-                return type;
+        if (assemblies == nullptr) {
+            return nullptr;
+        }
+
+        const auto assembly_count = assemblies->get_size();
+        const auto managed_string = sdk::VM::create_managed_string(utility::widen(this->get_full_name()));
+
+        for (auto i = 0; i < assembly_count; ++i) {
+            auto assembly = (REManagedObject*)assemblies->get_element(i);
+
+            if (assembly == nullptr) {
+                continue;
             }
-        } else { // RE7
-            static auto get_types_method = assembly_type->get_method("GetTypes");
 
-            if (get_types_method != nullptr) {
-                auto types = get_types_method->call<sdk::SystemArray*>(context, assembly);
+            if (get_assembly_type_func != nullptr) {
+                auto type = get_assembly_type_func->call_safe<REManagedObject*>(context, assembly, managed_string);
 
-                if (types != nullptr) {
-                    const auto type_count = types->get_size();
+                if (type != nullptr) {
+                    std::unique_lock _{g_runtime_type_mtx};
+                    g_runtime_type_map[this] = type;
+                    return type;
+                }
+            } else { // RE7
+                static auto get_types_method = assembly_type->get_method("GetTypes");
 
-                    for (auto j = 0; j < type_count; ++j) {
-                        auto type = (REManagedObject*)types->get_element(j);
+                if (get_types_method != nullptr) {
+                    auto types = get_types_method->call_safe<sdk::SystemArray*>(context, assembly);
 
-                        if (type == nullptr) {
-                            continue;
-                        }
+                    if (types != nullptr) {
+                        const auto type_count = types->get_size();
 
-                        auto type_t = type->get_type_definition();
+                        for (auto j = 0; j < type_count; ++j) {
+                            auto type = (REManagedObject*)types->get_element(j);
 
-                        if (type_t == nullptr) {
-                            continue;
-                        }
+                            if (type == nullptr) {
+                                continue;
+                            }
 
-                        static auto get_namespace_method = type_t->get_method("get_Namespace");
-                        static auto get_name_method = type_t->get_method("get_Name");
+                            auto type_t = type->get_type_definition();
 
-                        auto ns = get_namespace_method->call<SystemString*>(context, type);
-                        auto name = get_name_method->call<SystemString*>(context, type);
+                            if (type_t == nullptr) {
+                                continue;
+                            }
 
-                        if (ns == nullptr || name == nullptr) {
-                            continue;
-                        }
+                            static auto get_namespace_method = type_t->get_method("get_Namespace");
+                            static auto get_name_method = type_t->get_method("get_Name");
 
-                        const auto full_name = utility::narrow(ns->data) + "." + utility::narrow(name->data);
+                            auto ns = get_namespace_method->call_safe<SystemString*>(context, type);
+                            auto name = get_name_method->call_safe<SystemString*>(context, type);
 
-                        if (full_name == this->get_full_name()) {
-                            std::unique_lock _{g_runtime_type_mtx};
-                            g_runtime_type_map[this] = type;
-                            return type;
+                            if (ns == nullptr || name == nullptr) {
+                                continue;
+                            }
+
+                            const auto full_name = utility::narrow(ns->data) + "." + utility::narrow(name->data);
+
+                            if (full_name == this->get_full_name()) {
+                                std::unique_lock _{g_runtime_type_mtx};
+                                g_runtime_type_map[this] = type;
+                                return type;
+                            }
                         }
                     }
                 }
             }
         }
+    } catch (const std::exception&) {
+        return nullptr;
     }
 
     std::unique_lock _{g_runtime_type_mtx};
@@ -1057,13 +1061,20 @@ void* RETypeDefinition::create_instance() const {
         const auto old_obj_type = this->get_vm_obj_type();
         set_vm_obj_type(::via::clr::VMObjType::ValType);
 
-        auto result = create_instance_alternative_func->call<REManagedObject*>(sdk::get_thread_context(), typeof);
-
-        set_vm_obj_type(old_obj_type);
-
-        return result;
+        try {
+            auto result = create_instance_alternative_func->call_safe<REManagedObject*>(sdk::get_thread_context(), typeof);
+            set_vm_obj_type(old_obj_type);
+            return result;
+        } catch (const std::exception&) {
+            set_vm_obj_type(old_obj_type);
+            return nullptr;
+        }
     } else {
-        return create_instance_func->call<REManagedObject*>(sdk::get_thread_context(), typeof);
+        try {
+            return create_instance_func->call_safe<REManagedObject*>(sdk::get_thread_context(), typeof);
+        } catch (const std::exception&) {
+            return nullptr;
+        }
     }
 }
 
