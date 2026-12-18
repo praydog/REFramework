@@ -30,12 +30,15 @@
 #include <windows.h>
 #include <dxgi1_2.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -614,6 +617,230 @@ void regression_init_tests() {
             fmt("System.Object.GetType: r=%d out_count=0x%X", r, n));
     } else {
         S.record("get_params writes out_count 0 for a method without parameters", false, "System.Object.GetType missing");
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: IntegrityCheckBypass's job function validation (GitHub #1902).
+// ----------------------------------------------------------------------------------------------------------------
+// From TDB 82 the game's integrity check replaces the function pointer of queued engine jobs with the address of a UD2
+// instruction somewhere in the game. REFramework hooks the call sites that run jobs (immediate_patch_re9,
+// validate_job_func): a job whose function starts with UD2 gets the function REFramework last saw in the same job
+// entry, or a no-op when it has seen none. Job entries are reused for other jobs, so the function last seen in an
+// entry can belong to a different job than the one the entry holds now.
+//
+// The tests run jobs of their own through the engine's "run a JobSet's jobs on this thread" function (found by its
+// prologue; the same code in WotS, RE9, DD2, MHST3 and Pragmata), whose call site REFramework hooks. The JobSet and the
+// job entries are the plugin's statics, so nothing the game owns is touched. Engine layout, read from the function:
+//   JobSet: +0x00 function run after the jobs (null: none), +0x18 the first 8 job entries, +0x58 the rest,
+//           +0x74 job count, +0x7C kind.
+//   job entry: +0x00 its JobSet, +0x08 function, +0x10 context (first argument), +0x18 argument.
+const char* const JOB_RECYCLED = "job validation: a job in a reused job entry never runs the function of the job the entry held before";
+const char* const JOB_RESTORED = "job validation: a job whose function the integrity check replaced still runs its own function";
+const char* const JOB_SAME_DATA = "job validation: a replaced job runs its own function, not that of another job with the same JobSet, context and argument";
+
+enum class EngineJobSetKind : uint8_t { Counted = 0, SingleJob = 3 };
+
+struct alignas(16) EngineJob {
+    void* job_set;
+    void (*func)(void* ctx, void* arg);
+    void* ctx;
+    void* arg;
+    void* next;
+};
+
+struct alignas(16) EngineJobSet {
+    void* after_jobs;
+    void* after_jobs_arg;
+    void* after_jobs_ctx;
+    EngineJob* jobs[8];
+    EngineJob** more_jobs;
+    uint8_t unknown_60[0x14];
+    uint32_t job_count;
+    uint32_t unknown_78;
+    EngineJobSetKind kind;
+    uint8_t unknown_7d[3];
+};
+static_assert(offsetof(EngineJob, func) == 0x08 && offsetof(EngineJob, ctx) == 0x10 && offsetof(EngineJob, arg) == 0x18);
+static_assert(offsetof(EngineJobSet, jobs) == 0x18 && offsetof(EngineJobSet, more_jobs) == 0x58 &&
+    offsetof(EngineJobSet, job_count) == 0x74 && offsetof(EngineJobSet, kind) == 0x7C);
+
+// What the integrity check puts in a job's function pointer: an address whose code starts with UD2. Never executed as
+// long as REFramework's hook is on the call site (the tests check that first); readable, so the hook can look at it.
+alignas(16) const uint8_t g_ud2_job[16]{0x0F, 0x0B, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+
+struct JobCall {
+    void* ctx;
+    void* arg;
+};
+std::vector<JobCall> g_job_a_calls{};
+
+void job_a(void* ctx, void* arg) {
+    g_job_a_calls.push_back({ctx, arg});
+}
+
+std::vector<JobCall> g_job_c_calls{};
+
+void job_c(void* ctx, void* arg) {
+    g_job_c_calls.push_back({ctx, arg});
+}
+
+int g_ctx_a{}, g_arg_a{}, g_ctx_b{}, g_arg_b{}, g_ctx_c{}, g_arg_c{}, g_ctx_d{}, g_arg_d{};
+EngineJobSet g_recycled_set{}, g_restored_set{}, g_same_data_set{};
+EngineJob g_recycled_job{}, g_restored_job{}, g_same_data_job_a{}, g_same_data_job_c{};
+
+using RunJobSet = void (*)(EngineJobSet*);
+
+bool is_readable(uintptr_t addr, size_t size);
+
+// Runs the JobSet's jobs; false when running them faulted (the UD2 function ran, or REFramework jumped somewhere wrong).
+bool run_job_set(RunJobSet run, EngineJobSet* set) {
+    __try {
+        run(set);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The engine's function, or nullptr. push r15; push r14; push rsi; push rdi; push rbx; sub rsp, 20h; mov rsi, rcx;
+// cmp byte ptr [rcx+7Ch], 3 (the kind).
+RunJobSet find_run_job_set() {
+    static const uint8_t prologue[]{0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x80, 0x79, 0x7C, 0x03};
+    const auto game = (uint8_t*)GetModuleHandleW(nullptr);
+    const auto nt = (IMAGE_NT_HEADERS*)(game + ((IMAGE_DOS_HEADER*)game)->e_lfanew);
+    auto section = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
+            continue;
+        }
+        const auto begin = game + section->VirtualAddress;
+        const auto end = begin + section->Misc.VirtualSize;
+        if (!is_readable((uintptr_t)begin, end - begin)) {
+            continue;
+        }
+        const auto it = std::search(begin, end, std::boyer_moore_horspool_searcher(std::begin(prologue), std::end(prologue)));
+        if (it != end) {
+            return (RunJobSet)it;
+        }
+    }
+    return nullptr;
+}
+
+void regression_job_validation_tests() {
+    auto& S = g_regression;
+    const auto tdb_version = *(const uint32_t*)((const uint8_t*)g_param->sdk->functions->get_tdb() + 4);
+
+    if (tdb_version < 82) {
+        const auto why = fmt("REFramework validates job functions from TDB 82 on (immediate_patch_re9); this game is TDB %u", tdb_version);
+        S.set(JOB_RECYCLED, "SKIP", why);
+        S.set(JOB_RESTORED, "SKIP", why);
+        S.set(JOB_SAME_DATA, "SKIP", why);
+        return;
+    }
+
+    const auto run = find_run_job_set();
+    if (run == nullptr) {
+        S.record(JOB_RECYCLED, false, "the engine's run-a-JobSet function was not found");
+        S.record(JOB_RESTORED, false, "the engine's run-a-JobSet function was not found");
+        S.record(JOB_SAME_DATA, false, "the engine's run-a-JobSet function was not found");
+        return;
+    }
+
+    // Its call site: mov rax, [rdx+8] (the job's function), then REFramework's hook (a jump) where the original has
+    // mov rcx, [rdx+10h].
+    const uint8_t* site = nullptr;
+    for (auto p = (const uint8_t*)run; p < (const uint8_t*)run + 0x60; ++p) {
+        if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x42 && p[3] == 0x08) {
+            site = p;
+            break;
+        }
+    }
+    if (site == nullptr || !(site[4] == 0xE9 || (site[4] == 0xFF && site[5] == 0x25))) {
+        const auto why = site == nullptr ? std::string{"no mov rax, [rdx+8] in the run-a-JobSet function"}
+                                         : fmt("REFramework's hook is not on the run-a-JobSet call site %p (bytes after it: %02X %02X)", site, site[4], site[5]);
+        S.record(JOB_RECYCLED, false, why);
+        S.record(JOB_RESTORED, false, why);
+        S.record(JOB_SAME_DATA, false, why);
+        return;
+    }
+
+    // A job entry runs job A, is reused for job B, and the integrity check replaces B's function with UD2. REFramework
+    // has seen only A's function in that entry. Job A must not run with job B's context and argument, and the entry
+    // must not be left holding A's function for B.
+    {
+        g_job_a_calls.clear();
+        g_recycled_set.jobs[0] = &g_recycled_job;
+        g_recycled_set.job_count = 1;
+        g_recycled_set.kind = EngineJobSetKind::Counted;
+        g_recycled_job = {&g_recycled_set, job_a, &g_ctx_a, &g_arg_a, nullptr};
+        const auto ran_a = run_job_set(run, &g_recycled_set);
+        const auto a_calls = g_job_a_calls.size();
+
+        g_recycled_job.func = (void (*)(void*, void*))&g_ud2_job[0];
+        g_recycled_job.ctx = &g_ctx_b;
+        g_recycled_job.arg = &g_arg_b;
+        const auto ran_b = run_job_set(run, &g_recycled_set);
+
+        size_t a_with_b = 0;
+        for (const auto& c : g_job_a_calls) {
+            a_with_b += c.ctx == &g_ctx_b || c.arg == &g_arg_b;
+        }
+        const auto entry_func = g_recycled_job.func;
+        if (!ran_a || a_calls != 1 || g_job_a_calls[0].ctx != &g_ctx_a || g_job_a_calls[0].arg != &g_arg_a) {
+            S.record(JOB_RECYCLED, false, fmt("setup: job A did not run once with its own context (ran %d, %zu calls)", ran_a, a_calls));
+        } else {
+            S.record(JOB_RECYCLED, ran_b && a_with_b == 0 && entry_func != job_a,
+                fmt("job B run %s; job A's function ran %zu time(s) with job B's context/argument; the entry's function afterwards: %s",
+                    ran_b ? "returned" : "FAULTED", a_with_b,
+                    entry_func == job_a ? "job A's" : entry_func == (void (*)(void*, void*))&g_ud2_job[0] ? "the UD2 address" : "other"));
+        }
+    }
+
+    // Control (passes on master on purpose): a job entry runs job A, then the integrity check replaces the function of
+    // that same job (same context and argument) with UD2. REFramework restores A's function and A runs again; a fix
+    // for the test above must keep this.
+    {
+        g_job_a_calls.clear();
+        g_restored_set.jobs[0] = &g_restored_job;
+        g_restored_set.job_count = 1;
+        g_restored_set.kind = EngineJobSetKind::Counted;
+        g_restored_job = {&g_restored_set, job_a, &g_ctx_c, &g_arg_c, nullptr};
+        const auto ran_first = run_job_set(run, &g_restored_set);
+
+        g_restored_job.func = (void (*)(void*, void*))&g_ud2_job[0];
+        const auto ran_second = run_job_set(run, &g_restored_set);
+
+        size_t with_c = 0;
+        for (const auto& c : g_job_a_calls) {
+            with_c += c.ctx == &g_ctx_c && c.arg == &g_arg_c;
+        }
+        S.record(JOB_RESTORED, ran_first && ran_second && with_c == 2 && g_job_a_calls.size() == 2,
+            fmt("runs returned %d/%d; job A ran %zu time(s), %zu with its own context and argument (expected 2)", ran_first,
+                ran_second, g_job_a_calls.size(), with_c));
+    }
+
+    // Control (passes on master on purpose): one JobSet runs two jobs with the same context and argument but different
+    // functions, as the game does (a title-screen run of WotS saw one (JobSet, context, argument) run several functions,
+    // in several entries). The integrity check replaces the second job's function with UD2. It must get its own
+    // function back, not the first job's: the job's data alone does not tell which function it runs.
+    {
+        g_job_a_calls.clear();
+        g_job_c_calls.clear();
+        g_same_data_set.jobs[0] = &g_same_data_job_a;
+        g_same_data_set.jobs[1] = &g_same_data_job_c;
+        g_same_data_set.job_count = 2;
+        g_same_data_set.kind = EngineJobSetKind::Counted;
+        g_same_data_job_a = {&g_same_data_set, job_a, &g_ctx_d, &g_arg_d, nullptr};
+        g_same_data_job_c = {&g_same_data_set, job_c, &g_ctx_d, &g_arg_d, nullptr};
+        const auto ran_first = run_job_set(run, &g_same_data_set);
+
+        g_same_data_job_c.func = (void (*)(void*, void*))&g_ud2_job[0];
+        const auto ran_second = run_job_set(run, &g_same_data_set);
+
+        S.record(JOB_SAME_DATA, ran_first && ran_second && g_job_a_calls.size() == 2 && g_job_c_calls.size() == 2,
+            fmt("runs returned %d/%d; job A ran %zu time(s) (expected 2), job C ran %zu time(s) (expected 2)", ran_first,
+                ran_second, g_job_a_calls.size(), g_job_c_calls.size()));
     }
 }
 
@@ -3354,6 +3581,7 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
         const auto c = read_frame_counters(param->sdk->functions->get_vm_context());
         g_regression.record(PI_FRAME, c.read && c.reference_count >= 1 && c.vm_count >= 1, c.str());
     }
+    regression_job_validation_tests();
 
     const auto f = param->functions;
     g_api.record("register callbacks", f->on_present(on_present) && f->on_lua_state_created(on_lua_state_created) &&
