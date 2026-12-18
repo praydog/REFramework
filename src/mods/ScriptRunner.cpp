@@ -1525,6 +1525,9 @@ void ScriptRunner::reset_scripts() {
 
     m_has_any_transform_updates = false;
 
+    // A reset starts a fresh script run: a fault the old scripts already dumped is dumped again if it recurs.
+    sdk::VMContext::clear_access_violation_dumps();
+
     //creating the main lua state
     m_main_state = std::make_shared<ScriptState>(make_gc_data(),true);
     //inserting it into the states vector
