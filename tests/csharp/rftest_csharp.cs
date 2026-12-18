@@ -33,6 +33,17 @@ public class RfTestCsharp {
     static int s_postAfterPre;
     static bool s_postFinished;
 
+    // Control (passes on master on purpose): the attribute form that already worked. A [Callback(UpdateBehavior, Pre)]
+    // method runs in Pre, i.e. outside the window between UpdateBehavior.Pre and UpdateBehavior.Post. It has markers of
+    // its own, so it keeps measuring after the Post test above has removed its markers.
+    const string CallbackPreWindowTest = "Callback(UpdateBehavior, Pre) fires in Pre, not Post";
+    static bool s_preWindowMarkersInstalled;
+    static bool s_preWindowMarkersActive;
+    static bool s_preWindowAfterPre;
+    static int s_preWindowTotal;
+    static int s_preWindowOutside;
+    static bool s_preWindowFinished;
+
     static string ResultsPath() {
         var game = Path.GetDirectoryName(Environment.ProcessPath);
         return Path.Combine(game, "reframework", "data", "rftest", "results", "csharp.json");
@@ -133,6 +144,7 @@ public class RfTestCsharp {
         lock (s_lock) {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
             if (!s_postFinished) Record(CallbackPostTest, "FAIL", "pending: no UpdateBehavior Post callback yet");
+            if (!s_preWindowFinished) Record(CallbackPreWindowTest, "FAIL", "pending: the Pre window check did not finish");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
             Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
         }
@@ -192,6 +204,42 @@ public class RfTestCsharp {
             if (!s_mainDone) return;
         }
         Write();
+    }
+
+    [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
+    public static void OnUpdateBehaviorPreWindow() {
+        if (!s_preWindowMarkersInstalled) {
+            s_preWindowMarkersInstalled = true;
+            UpdateBehavior.Pre += OnPreWindowPreMarker;
+            UpdateBehavior.Post += OnPreWindowPostMarker;
+        }
+        if (Volatile.Read(ref s_preWindowFinished) || !s_preWindowMarkersActive) return;
+
+        bool afterPre = s_preWindowAfterPre;
+        int total = Interlocked.Increment(ref s_preWindowTotal);
+        if (!afterPre) Interlocked.Increment(ref s_preWindowOutside);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_preWindowFinished) return;
+            s_preWindowFinished = true;
+            UpdateBehavior.Pre -= OnPreWindowPreMarker;
+            UpdateBehavior.Post -= OnPreWindowPostMarker;
+            int outside = s_preWindowOutside;
+            var detail = $"{outside} of {total} [Callback(UpdateBehavior, Pre)] calls ran outside the window between UpdateBehavior.Pre and UpdateBehavior.Post";
+            Record(CallbackPreWindowTest, outside == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
+    }
+
+    static void OnPreWindowPreMarker() {
+        if (s_preWindowMarkersActive) s_preWindowAfterPre = true;
+    }
+
+    static void OnPreWindowPostMarker() {
+        s_preWindowAfterPre = false;
+        s_preWindowMarkersActive = true;
     }
 
     // ---------------------------------------------------------------------------------------------------------------
