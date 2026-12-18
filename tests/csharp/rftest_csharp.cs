@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -288,6 +289,38 @@ public class RfTestCsharp {
         return detail;
     }
 
+    sealed class FinalizerBlocker {
+        readonly ManualResetEventSlim _entered;
+        readonly ManualResetEventSlim _release;
+        public FinalizerBlocker(ManualResetEventSlim entered, ManualResetEventSlim release) {
+            _entered = entered;
+            _release = release;
+        }
+        ~FinalizerBlocker() {
+            _entered.Set();
+            _release.Wait(5000);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void QueueFinalizerBlocker(ManualResetEventSlim entered, ManualResetEventSlim release) {
+        new FinalizerBlocker(entered, release);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong CreateGlobalizedObjectInHolder(TypeDefinition objectT, Method setValue, ManagedObject holder) {
+        var inner = objectT.CreateManagedArray(1);
+        Check(inner != null, "CreateManagedArray(System.Object, 1) returned null");
+        setValue.Invoke(holder, new object[] { inner, 0 });
+        return inner.GetAddress();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WrapCachedAndDrop(ulong addr) {
+        var w = ManagedObject.ToManagedObject(addr);
+        Check(w != null, "ManagedObject.ToManagedObject returned null for live globalized object");
+    }
+
     static void RunTests() {
         var tdb = TDB.Get();
 
@@ -333,6 +366,54 @@ public class RfTestCsharp {
             Eq((obj as IObject).GetTypeDefinition().GetFullName(), "System.String", "ToUpper result type");
             Eq(len.Invoke(obj, new object[0]).DWord, 6u, "ToUpper result length");
             return null;
+        });
+
+        // When GC clears a dead cached ManagedObject's WeakReference and a new wrapper is created for the same
+        // live native address before the old wrapper's finalizer runs ReturnToPool(), ReturnToPool() must not
+        // evict the newer live wrapper from ManagedObject::Cache.
+        Test("finalizing an old ManagedObject wrapper does not evict a newer cached wrapper", () => {
+            var objectT = Type("System.Object");
+            var setValue = Find("System.Array", "SetValue(System.Object, System.Int32)");
+            var holder = objectT.CreateManagedArray(1).Globalize();
+            Check(holder != null, "CreateManagedArray holder");
+
+            // Store inner inside holder so RE Engine keeps it globalized (ref_count >= 1) independently of C# wrappers.
+            var addr = CreateGlobalizedObjectInHolder(objectT, setValue, holder);
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+            GC.WaitForPendingFinalizers();
+
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            ManagedObject w2 = null;
+            ManagedObject w3 = null;
+            try {
+                // Pause the finalizer thread inside FinalizerBlocker so the old cached wrapper w1 stays queued
+                // while we re-wrap the same native address into w2.
+                QueueFinalizerBlocker(entered, release);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                Check(entered.Wait(5000), "finalizer thread did not enter blocker within 5 s");
+
+                // Create cached wrapper w1, drop it, and run GC so Cache's WeakReference clears while w1 waits to finalize.
+                WrapCachedAndDrop(addr);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+
+                // Re-wrap the same live address into w2 before w1's ReturnToPool() runs.
+                w2 = ManagedObject.ToManagedObject(addr);
+                Check(w2 != null, "second ToManagedObject returned null");
+            } finally {
+                release.Set();
+            }
+
+            // Now let w1's ReturnToPool() execute on the finalizer thread.
+            GC.WaitForPendingFinalizers();
+
+            w3 = ManagedObject.ToManagedObject(addr);
+            bool same = ReferenceEquals(w2, w3);
+            GC.KeepAlive(w2);
+            GC.KeepAlive(holder);
+
+            Check(same, $"live cached wrapper for 0x{addr:X} was evicted by old wrapper's ReturnToPool()");
+            return $"cached wrapper for 0x{addr:X} preserved across old wrapper finalization";
         });
 
         Test("Struct arguments and struct return (via.vec3.op_Addition)", () => {
