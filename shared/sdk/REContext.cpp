@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <dbghelp.h>
 
+#include <mutex>
 #include <shared_mutex>
+#include <unordered_set>
 #include <spdlog/spdlog.h>
 
 #include "utility/Scan.hpp"
@@ -683,11 +685,33 @@ namespace sdk {
         }
     }
 
+    // A failing invoke (e.g. a Lua mod calling an engine method with a bad this/argument) faults at the same
+    // instruction every time it is retried. Logging the full registers and walking the stack with DbgHelp on every
+    // retry floods the log and costs ~1-10 ms per fault, so only dump the first time each faulting RIP is seen.
+    static bool should_dump_access_violation(uintptr_t rip) {
+        static std::mutex mutex{};
+        static std::unordered_set<uintptr_t> seen_rips{};
+        constexpr size_t max_tracked_rips = 256;
+
+        std::lock_guard lock{mutex};
+        if (seen_rips.size() >= max_tracked_rips && seen_rips.find(rip) == seen_rips.end()) {
+            return true; // don't suppress diagnostics we can no longer track
+        }
+
+        return seen_rips.emplace(rip).second;
+    }
+
     void sdk::VMContext::ScopedTranslator::translator(unsigned int code, struct ::_EXCEPTION_POINTERS* exc) {
         spdlog::info("VMContext: Caught exception code {:x}", code);
 
         switch (code) {
         case EXCEPTION_ACCESS_VIOLATION: {
+            const auto rip = (uintptr_t)exc->ContextRecord->Rip;
+            if (!should_dump_access_violation(rip)) {
+                spdlog::error("VMContext: Access violation at RIP {:x} (repeat; suppressing duplicate register/callstack dump)", rip);
+                break;
+            }
+
             spdlog::info("VMContext: Attempting to handle access violation. Attempting to dump callstack...");
 
             spdlog::error("RIP: {:x}", exc->ContextRecord->Rip);
