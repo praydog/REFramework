@@ -381,6 +381,47 @@ public class RfTestCsharp {
             return null;
         });
 
+        // ValueType.Ptr() / GetAddress() expose a raw pointer to the backing byte[] for native calls and field writes.
+        // Without pinning the backing array for the ValueType's lifetime (e.g. on the Pinned Object Heap), a compacting
+        // GC relocates m_data and invalidates any address obtained before collection.
+        Test("ValueType address stays fixed across compacting GC", () => {
+            var vec3 = Type("via.vec3");
+            const int count = 32;
+            var garbage = new List<byte[]>(count);
+            var values = new REFrameworkNET.ValueType[count];
+            var before = new ulong[count];
+
+            for (int i = 0; i < count; i++) {
+                // Allocate disposable padding before each ValueType so Gen0 compaction has free space to slide into.
+                garbage.Add(new byte[256]);
+                var v = new REFrameworkNET.ValueType(vec3);
+                WriteF(Addr(v), i + 1.5f);
+                values[i] = v;
+                before[i] = v.GetAddress();
+            }
+
+            garbage.Clear();
+            garbage = null;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+
+            int moved = 0;
+            string firstMove = null;
+            for (int i = 0; i < count; i++) {
+                var after = values[i].GetAddress();
+                if (after != before[i]) {
+                    if (firstMove == null) firstMove = $"[{i}] 0x{before[i]:X} -> 0x{after:X}";
+                    moved++;
+                }
+                Eq(ReadF(Addr(values[i])), i + 1.5f, $"value[{i}].x after GC");
+            }
+            GC.KeepAlive(values);
+
+            var detail = $"{moved} of {count} ValueTypes moved across compacting GC" +
+                         (firstMove != null ? $" (first: {firstMove})" : "");
+            Eq(moved, 0, detail);
+            return detail;
+        });
+
         Test("MethodHook: args, changing an arg, replacing the return", () => {
             var max = Find("System.Math", "Max(System.Int32, System.Int32)");
             uint seenA = 0, seenB = 0;
