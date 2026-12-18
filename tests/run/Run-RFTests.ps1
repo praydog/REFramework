@@ -39,9 +39,12 @@ Scenarios:
                    rftest_plugin.dll: REFramework must skip it and still load the plugins after it.
   DeniedFontLink     A symbolic link in reframework\fonts whose target the user may not read (a file in a folder of
                    the runner's with a deny entry for the current user): REFramework must still initialize.
-  DeniedScriptLink   The same link in reframework\autorun, named like a script: the other scripts must still load.
+  DeniedScriptLink   The same link in reframework\autorun, named like a script: the other scripts must still load
+                   without a message box. Before PR #1920 REFramework shows its script error box for it ("cannot open
+                   ... Permission denied"), which stops an unattended run until someone presses OK.
   DeniedPluginLink   The same link in reframework\plugins, named like a DLL that sorts before rftest_plugin.dll: the
-                   plugins after it must still load.
+                   plugins after it must still load. A control: builds before PR #1920 pass too (the DLL fails to
+                   load and is listed as a load error).
                    The Denied* scenarios create a symbolic link: run them elevated or with Developer Mode on.
 
 .EXAMPLE
