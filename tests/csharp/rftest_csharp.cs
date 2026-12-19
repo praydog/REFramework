@@ -25,6 +25,34 @@ public class RfTestCsharp {
     static bool s_finished;
 
     const string CallbackTest = "Callback(UpdateBehavior, Pre) fires";
+    const string CallbackPostTest = "Callback(UpdateBehavior, Post) fires in Post, not Pre";
+    static bool s_postMarkersInstalled;
+    static bool s_postMarkersActive;
+    static bool s_afterUpdateBehaviorPre;
+    static int s_postTotal;
+    static int s_postAfterPre;
+    static bool s_postFinished;
+
+    // Control (passes on master on purpose): the attribute form that already worked. A [Callback(UpdateBehavior, Pre)]
+    // method runs in Pre, i.e. outside the window between UpdateBehavior.Pre and UpdateBehavior.Post. It has markers of
+    // its own, so it keeps measuring after the Post test above has removed its markers.
+    const string CallbackPreWindowTest = "Callback(UpdateBehavior, Pre) fires in Pre, not Post";
+    static bool s_preWindowMarkersInstalled;
+    static bool s_preWindowMarkersActive;
+    static bool s_preWindowAfterPre;
+    static int s_preWindowTotal;
+    static int s_preWindowOutside;
+    static bool s_preWindowFinished;
+
+    // The same check as the UpdateBehavior Post test for a second callback type, LockScene (an entry FreeCam and
+    // Graphics use in every game): CallbackAttribute is generic over the type, so the Post form must hold for any.
+    const string CallbackLockScenePostTest = "Callback(LockScene, Post) fires in Post, not Pre";
+    static bool s_lockSceneMarkersInstalled;
+    static bool s_lockSceneMarkersActive;
+    static bool s_afterLockScenePre;
+    static int s_lockSceneTotal;
+    static int s_lockSceneAfterPre;
+    static bool s_lockSceneFinished;
 
     static string ResultsPath() {
         var game = Path.GetDirectoryName(Environment.ProcessPath);
@@ -125,6 +153,9 @@ public class RfTestCsharp {
     public static void Main() {
         lock (s_lock) {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
+            if (!s_postFinished) Record(CallbackPostTest, "FAIL", "pending: no UpdateBehavior Post callback yet");
+            if (!s_preWindowFinished) Record(CallbackPreWindowTest, "FAIL", "pending: the Pre window check did not finish");
+            if (!s_lockSceneFinished) Record(CallbackLockScenePostTest, "FAIL", "pending: no LockScene Post callback yet");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
             Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
         }
@@ -140,6 +171,11 @@ public class RfTestCsharp {
 
     [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
     public static void OnUpdateBehavior() {
+        if (!s_postMarkersInstalled) {
+            s_postMarkersInstalled = true;
+            UpdateBehavior.Pre += OnUpdateBehaviorPreMarker;
+            UpdateBehavior.Post += OnUpdateBehaviorPostMarker;
+        }
         if (Volatile.Read(ref s_finished) || Interlocked.Increment(ref s_updates) < 30) return;
         lock (s_lock) {
             if (s_finished) return;
@@ -148,6 +184,111 @@ public class RfTestCsharp {
             if (!s_mainDone) return;
         }
         Write();
+    }
+
+    static void OnUpdateBehaviorPreMarker() {
+        if (s_postMarkersActive) s_afterUpdateBehaviorPre = true;
+    }
+
+    static void OnUpdateBehaviorPostMarker() {
+        s_afterUpdateBehaviorPre = false;
+        s_postMarkersActive = true;
+    }
+
+    [Callback(typeof(UpdateBehavior), CallbackType.Post)]
+    public static void OnUpdateBehaviorPost() {
+        if (Volatile.Read(ref s_postFinished) || !s_postMarkersActive) return;
+
+        bool afterPre = s_afterUpdateBehaviorPre;
+        int total = Interlocked.Increment(ref s_postTotal);
+        if (afterPre) Interlocked.Increment(ref s_postAfterPre);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_postFinished) return;
+            s_postFinished = true;
+            UpdateBehavior.Pre -= OnUpdateBehaviorPreMarker;
+            UpdateBehavior.Post -= OnUpdateBehaviorPostMarker;
+            int inPost = s_postAfterPre;
+            var detail = $"{inPost} of {total} [Callback(UpdateBehavior, Post)] calls ran after UpdateBehavior.Pre and before UpdateBehavior.Post";
+            Record(CallbackPostTest, inPost == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
+    }
+
+    [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
+    public static void OnUpdateBehaviorPreWindow() {
+        if (!s_preWindowMarkersInstalled) {
+            s_preWindowMarkersInstalled = true;
+            UpdateBehavior.Pre += OnPreWindowPreMarker;
+            UpdateBehavior.Post += OnPreWindowPostMarker;
+        }
+        if (Volatile.Read(ref s_preWindowFinished) || !s_preWindowMarkersActive) return;
+
+        bool afterPre = s_preWindowAfterPre;
+        int total = Interlocked.Increment(ref s_preWindowTotal);
+        if (!afterPre) Interlocked.Increment(ref s_preWindowOutside);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_preWindowFinished) return;
+            s_preWindowFinished = true;
+            UpdateBehavior.Pre -= OnPreWindowPreMarker;
+            UpdateBehavior.Post -= OnPreWindowPostMarker;
+            int outside = s_preWindowOutside;
+            var detail = $"{outside} of {total} [Callback(UpdateBehavior, Pre)] calls ran outside the window between UpdateBehavior.Pre and UpdateBehavior.Post";
+            Record(CallbackPreWindowTest, outside == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
+    }
+
+    static void OnPreWindowPreMarker() {
+        if (s_preWindowMarkersActive) s_preWindowAfterPre = true;
+    }
+
+    static void OnPreWindowPostMarker() {
+        s_preWindowAfterPre = false;
+        s_preWindowMarkersActive = true;
+    }
+
+    // The markers are added from the attribute method's first call, after the attribute installed it, so in each
+    // invocation list the attribute method comes before the marker.
+    [Callback(typeof(LockScene), CallbackType.Post)]
+    public static void OnLockScenePost() {
+        if (!s_lockSceneMarkersInstalled) {
+            s_lockSceneMarkersInstalled = true;
+            LockScene.Pre += OnLockScenePreMarker;
+            LockScene.Post += OnLockScenePostMarker;
+        }
+        if (Volatile.Read(ref s_lockSceneFinished) || !s_lockSceneMarkersActive) return;
+
+        bool afterPre = s_afterLockScenePre;
+        int total = Interlocked.Increment(ref s_lockSceneTotal);
+        if (afterPre) Interlocked.Increment(ref s_lockSceneAfterPre);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_lockSceneFinished) return;
+            s_lockSceneFinished = true;
+            LockScene.Pre -= OnLockScenePreMarker;
+            LockScene.Post -= OnLockScenePostMarker;
+            int inPost = s_lockSceneAfterPre;
+            var detail = $"{inPost} of {total} [Callback(LockScene, Post)] calls ran after LockScene.Pre and before LockScene.Post";
+            Record(CallbackLockScenePostTest, inPost == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
+    }
+
+    static void OnLockScenePreMarker() {
+        if (s_lockSceneMarkersActive) s_afterLockScenePre = true;
+    }
+
+    static void OnLockScenePostMarker() {
+        s_afterLockScenePre = false;
+        s_lockSceneMarkersActive = true;
     }
 
     // ---------------------------------------------------------------------------------------------------------------
