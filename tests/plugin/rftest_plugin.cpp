@@ -2565,35 +2565,43 @@ int rftest_fault_code(lua_State* L) {
 // before it. So the plugin faults twice before it (one dump, one suppressed repeat), and once more after it, from the
 // same call path: that fault is dumped again. The faults: System.String.get_Length invoked through the plugin API on a
 // `this` in a region the plugin reserves and never makes accessible, so the method faults at its first read of the
-// object and writes nothing. A vectored exception handler records the RIP of the access violations in that region (it
-// changes nothing: the exception goes on to the translator). The log is checked for the first reset's line before the
-// first faults, so a plugin that initialized after it fails the test instead of passing it vacuously. on_pre_update
+// object and writes nothing. The faulting RIP is the one in the first fault's dump: the last "RIP: " dump line after
+// the plugin's "starting" line. (Not a vectored exception handler: REFramework's AddVectoredExceptionHandler hook
+// refuses the first one from an unknown module in the games with an integrity check, MH Wilds among them.) The log is
+// checked for the first reset's line before the first faults, so a plugin that initialized after it fails the test
+// instead of passing it vacuously. on_pre_update
 // runs the fault after the reset once on_lua_state_created has fired (reset_scripts clears the history before it
 // creates the state); on_present records the result.
 // ----------------------------------------------------------------------------------------------------------------
 const char* const AV_RESET = "an access violation dumped before a script reset is dumped again when it recurs after the reset";
 constexpr size_t BAD_THIS_SIZE = 0x10000;
-std::atomic<uintptr_t> g_bad_this{0};
-std::atomic<uintptr_t> g_bad_this_rip{0};
+uintptr_t g_bad_this{}; // the game thread's only (plugin initialization, then on_pre_update)
 
-LONG CALLBACK bad_this_watch(EXCEPTION_POINTERS* e) {
-    const auto r = e->ExceptionRecord;
-    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 &&
-        r->ExceptionInformation[1] - g_bad_this.load() < BAD_THIS_SIZE) {
-        g_bad_this_rip = (uintptr_t)r->ExceptionAddress;
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
+template <typename Fn>
+bool for_each_log_line(std::filesystem::path& path, Fn&& fn);
+
+// The RIP of the last register dump (VMContext's "RIP: <hex>" line) after the last line containing marker, or 0.
+uintptr_t last_dump_rip_after(const std::string& marker) {
+    uintptr_t rip{};
+    std::filesystem::path path{};
+    for_each_log_line(path, [&](const std::string& line) {
+        if (line.find(marker) != std::string::npos) {
+            rip = 0;
+        } else if (const auto at = line.find("] [error] RIP: "); at != std::string::npos) {
+            rip = (uintptr_t)strtoull(line.c_str() + at + 15, nullptr, 16);
+        }
+    });
+    return rip;
 }
 
 // Invokes System.String.get_Length on the reserved region count times; returns how many calls returned
 // REFRAMEWORK_ERROR_EXCEPTION, or -1 when the region or the method is missing.
 int invoke_bad_this(int count) {
-    if (g_bad_this.load() == 0) {
-        const auto p = (uintptr_t)VirtualAlloc(nullptr, BAD_THIS_SIZE, MEM_RESERVE, PAGE_NOACCESS);
-        if (p == 0 || AddVectoredExceptionHandler(1, bad_this_watch) == nullptr) {
+    if (g_bad_this == 0) {
+        g_bad_this = (uintptr_t)VirtualAlloc(nullptr, BAD_THIS_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+        if (g_bad_this == 0) {
             return -1;
         }
-        g_bad_this = p;
     }
     const auto get_length = API::get()->tdb()->find_method("System.String", "get_Length");
     if (get_length == nullptr) {
@@ -2602,7 +2610,7 @@ int invoke_bad_this(int count) {
     int raised{};
     for (int i = 0; i < count; ++i) {
         reframework::InvokeRet out{};
-        raised += g_param->sdk->method->invoke((REFrameworkMethodHandle)get_length, (void*)(g_bad_this.load() + 0x100), nullptr, 0,
+        raised += g_param->sdk->method->invoke((REFrameworkMethodHandle)get_length, (void*)(g_bad_this + 0x100), nullptr, 0,
             &out, sizeof(out)) == REFRAMEWORK_ERROR_EXCEPTION;
     }
     return raised;
@@ -2629,9 +2637,9 @@ void av_reset_before() {
     std::filesystem::path log{};
     auto& b = g_avr_before;
     b.reset_lines = count_log_lines("[ScriptRunner] Initializing Lua state for the first time", log);
-    g_bad_this_rip = 0;
-    b.raised = invoke_bad_this(2);
-    b.rip = g_bad_this_rip.load();
+    b.raised = invoke_bad_this(1);
+    b.rip = last_dump_rip_after("[rftest] plugin: starting");
+    b.raised += invoke_bad_this(1);
     if (b.rip != 0) {
         b.dumps = count_log_lines(rip_dump_needle(b.rip), log);
         b.repeats = count_log_lines(rip_repeat_needle(b.rip), log);
@@ -2643,17 +2651,15 @@ void av_reset_before() {
 void av_reset_after() {
     const auto& b = g_avr_before;
     std::filesystem::path log{};
-    g_bad_this_rip = 0;
     const auto raised = invoke_bad_this(1);
-    const auto rip = g_bad_this_rip.load();
-    const auto dumps = rip != 0 ? count_log_lines(rip_dump_needle(rip), log) - b.dumps : -1;
-    const auto repeats = rip != 0 ? count_log_lines(rip_repeat_needle(rip), log) - b.repeats : -1;
-    const auto ok = b.reset_lines == 0 && b.raised == 2 && b.rip != 0 && b.dumps == 1 && b.repeats == 1 && raised == 1 && rip == b.rip &&
-        dumps == 1 && repeats == 0;
+    const auto dumps = b.rip != 0 ? count_log_lines(rip_dump_needle(b.rip), log) - b.dumps : -1;
+    const auto repeats = b.rip != 0 ? count_log_lines(rip_repeat_needle(b.rip), log) - b.repeats : -1;
+    const auto ok = b.reset_lines == 0 && b.raised == 2 && b.rip != 0 && b.dumps == 1 && b.repeats == 1 && raised == 1 && dumps == 1 &&
+        repeats == 0;
     g_avr_result = Result{AV_RESET, ok ? "PASS" : "FAIL", fmt("before the first reset (its log lines then: %d, want 0): %d of 2 calls raised, "
-        "RIP %llx, %d dump(s) (want 1), %d repeat line(s) (want 1); after it: %d of 1 call raised, RIP %llx, %d dump(s) (want 1), "
-        "%d repeat line(s) (want 0)", b.reset_lines, b.raised, (unsigned long long)b.rip, b.dumps, b.repeats, raised,
-        (unsigned long long)rip, dumps, repeats)};
+        "RIP %llx (from the first call's dump), %d dump(s) (want 1), %d repeat line(s) (want 1); after it: %d of 1 call raised, "
+        "%d dump(s) at that RIP (want 1), %d repeat line(s) (want 0)", b.reset_lines, b.raised, (unsigned long long)b.rip, b.dumps,
+        b.repeats, raised, dumps, repeats)};
     g_avr_done = true;
 }
 
