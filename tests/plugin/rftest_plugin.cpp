@@ -1534,6 +1534,241 @@ void vt_keep_step() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: two definitions of one virtual method, hooked on one object, share its vtable slot
+// ----------------------------------------------------------------------------------------------------------------
+// HookManager keeps one hook per method definition, but a slot belongs to a virtual index: System.Object.ToString and
+// a type's own ToString override are two definitions with the same index. State A hooks System.Object.ToString on an
+// object of such a type, then state B hooks the type's own ToString on it: B's hook takes the slot. Deleting A must
+// leave B's hook in the slot and firing; deleting B then gives the object its own vtable back.
+// Removing a method's hook takes REFramework one frame (vtable test above: 1 frame in every game), so a slot that
+// still holds B's hook VT_SHARED_SETTLE frames after A's deletion is kept, not merely not yet restored.
+// Both hooks skip the original (their post returns null), so the plugin never runs the type's real ToString on an
+// object whose constructor did not run; a call is made only through a slot that holds B's hook.
+const char* const VT_SHARED = "removing the hook of one definition of a virtual method keeps another definition's hook in the same slot";
+constexpr int VT_SHARED_SETTLE = 30;
+
+const char* const VT_SHARED_SETUP = R"lua(
+local addr, tname = ...
+local o = sdk.to_managed_object(addr)
+if o == nil then error("sdk.to_managed_object returned nil") end
+local t = sdk.find_type_definition(tname)
+local m = t ~= nil and t:get_method("ToString") or nil
+if m == nil then error(tname .. ".ToString not found") end
+rftest_vt = { calls = 0 }
+sdk.hook_vtable(o, m, function(args) rftest_vt.calls = rftest_vt.calls + 1; return sdk.PreHookResult.SKIP_ORIGINAL end,
+    function(retval) return sdk.to_ptr(0) end)
+)lua";
+
+struct VtShared {
+    int step{0};
+    int frame{0};
+    API::ManagedObject* obj{};
+    std::string type{};  // the object's type, which declares its own ToString
+    lua_State* a{};      // hooks System.Object.ToString
+    lua_State* b{};      // hooks <type>.ToString
+    int index{};         // the shared vtable index
+    void* own{};         // <type>.ToString's function: the slot before any hook
+    void* hook_a{};      // the slot after A's hook
+    void* hook_b{};      // the slot after B's hook
+    uintptr_t info{};
+    std::string log{};
+};
+
+VtShared g_vts{};
+std::atomic<bool> g_vts_done{false};
+
+void vts_finish(const char* status, const std::string& detail) {
+    auto& v = g_vts;
+    for (auto L : {v.a, v.b}) {
+        if (L != nullptr) {
+            g_param->functions->delete_script_state(L);
+        }
+    }
+    v.a = v.b = nullptr;
+    g_regression.set(VT_SHARED, status, detail + (v.log.empty() ? "" : " [" + v.log + "]"));
+    v.step = 9;
+    g_vts_done = true;
+}
+
+// Loads VT_SHARED_SETUP into a new state for type tname; nullptr with the reason in why.
+lua_State* vts_state(const char* tname, std::string& why) {
+    const auto fns = g_param->functions;
+    const auto L = fns->create_script_state();
+    if (L == nullptr) {
+        why = "create_script_state returned null";
+        return nullptr;
+    }
+    fns->lock_lua();
+    if (luaL_loadstring(L, VT_SHARED_SETUP) != LUA_OK) {
+        why = pop_lua_error(L);
+    } else {
+        lua_pushinteger(L, (lua_Integer)(uintptr_t)g_vts.obj);
+        lua_pushstring(L, tname);
+        if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+            why = pop_lua_error(L);
+        }
+    }
+    fns->unlock_lua();
+    return L;
+}
+
+// Calls ToString through the slot, which holds B's hook (checked by the caller); B's hook count change, or -1.
+int vts_call_b(std::string& why) {
+    auto& v = g_vts;
+    const auto before = vt_calls(v.b);
+    if (before < 0) {
+        why = "no counter in state B";
+        return -1;
+    }
+    if (!vt_call(v.hook_b, g_param->sdk->functions->get_vm_context(), v.obj)) {
+        why = fmt("the call through B's hook %p faulted", v.hook_b);
+        return -1;
+    }
+    return vt_calls(v.b) - before;
+}
+
+// Called once per frame from on_pre_update after the vtable test above, until g_vts_done.
+void vt_shared_step() {
+    auto& v = g_vts;
+    const auto fns = g_param->functions;
+    ++v.frame;
+
+    switch (v.step) {
+    case 0: {
+        const auto tdb = API::get()->tdb();
+        const auto object_t = tdb->find_type("System.Object");
+        const auto base = object_t != nullptr ? object_t->find_method("ToString") : nullptr;
+        if (base == nullptr || base->get_virtual_index() < 0) {
+            vts_finish("FAIL", fmt("System.Object.ToString: method %p, vtable index %d", base, base != nullptr ? base->get_virtual_index() : -1));
+            return;
+        }
+        // The first type that declares its own ToString in System.Object's slot and can be created.
+        std::string tried{};
+        for (const char* name : {"System.Exception", "System.Text.StringBuilder", "System.Version"}) {
+            const auto t = tdb->find_type(name);
+            const auto m = t != nullptr ? t->find_method("ToString") : nullptr;
+            const auto index = m != nullptr ? m->get_virtual_index() : -1;
+            auto obj = (m != nullptr && m != base && index == base->get_virtual_index()) ? t->create_instance() : nullptr;
+            const auto slot = obj != nullptr ? vt_slot(obj, index) : nullptr;
+            tried += fmt("%s%s: type %p, ToString %p (System.Object's %p), index %d (System.Object's %d), instance %p, slot %p, own %p",
+                tried.empty() ? "" : "; ", name, t, m, base, index, base->get_virtual_index(), obj, slot, m != nullptr ? m->get_function_raw() : nullptr);
+            if (obj != nullptr && slot != nullptr && slot == m->get_function_raw()) {
+                v.obj = obj;
+                v.obj->add_ref();
+                v.type = name;
+                v.index = index;
+                v.own = slot;
+                break;
+            }
+        }
+        if (v.obj == nullptr) {
+            vts_finish("SKIP", "no creatable type in this game declares its own ToString in System.Object's slot: " + tried);
+            return;
+        }
+        copy_guarded((uintptr_t)v.obj, &v.info, sizeof(v.info));
+        v.log += v.type + ", vtable index " + std::to_string(v.index);
+        std::string why{};
+        v.a = vts_state("System.Object", why);
+        if (!why.empty()) {
+            vts_finish("FAIL", "setup, state A: " + why);
+            return;
+        }
+        v.step = 1;
+        v.frame = 0;
+        break;
+    }
+
+    case 1: { // A's hook takes the slot; then B hooks the type's own definition
+        const auto slot = vt_slot(v.obj, v.index);
+        if (slot == v.own || slot == nullptr) {
+            if (v.frame > VT_INSTALL_FRAMES) {
+                vts_finish("FAIL", fmt("A's hook (System.Object.ToString) not installed after %d frames: slot %p", VT_INSTALL_FRAMES, slot));
+            }
+            return;
+        }
+        v.hook_a = slot;
+        std::string why{};
+        v.b = vts_state(v.type.c_str(), why);
+        if (!why.empty()) {
+            vts_finish("FAIL", "setup, state B: " + why);
+            return;
+        }
+        v.log += fmt("; A's hook %p after %d frames", slot, v.frame);
+        v.step = 2;
+        v.frame = 0;
+        break;
+    }
+
+    case 2: { // B's hook takes the slot (control: a call reaches it); delete A
+        const auto slot = vt_slot(v.obj, v.index);
+        if (slot == v.hook_a || slot == v.own || slot == nullptr) {
+            if (v.frame > VT_INSTALL_FRAMES) {
+                vts_finish("FAIL", fmt("B's hook (%s.ToString) not in the slot after %d frames: slot %p (A's hook %p, own %p)", v.type.c_str(),
+                    VT_INSTALL_FRAMES, slot, v.hook_a, v.own));
+            }
+            return;
+        }
+        v.hook_b = slot;
+        std::string why{};
+        const auto b = vts_call_b(why);
+        if (b != 1) {
+            vts_finish("FAIL", fmt("control: one call through B's hook reached it %d times (want 1) %s", b, why.c_str()));
+            return;
+        }
+        v.log += fmt("; B's hook %p after %d frames, 1 call reached it, A's hook %d calls", slot, v.frame, vt_calls(v.a));
+        fns->delete_script_state(v.a);
+        v.a = nullptr;
+        v.step = 3;
+        v.frame = 0;
+        break;
+    }
+
+    case 3: { // VT_SHARED_SETTLE frames after deleting A, the slot must still hold B's hook and a call must reach it
+        const auto slot = vt_slot(v.obj, v.index);
+        if (slot == v.hook_b && v.frame < VT_SHARED_SETTLE) {
+            return;
+        }
+        uintptr_t info{};
+        copy_guarded((uintptr_t)v.obj, &info, sizeof(info));
+        if (slot != v.hook_b) {
+            vts_finish("FAIL", fmt("%d frames after deleting state A (which hooked System.Object.ToString), the slot is %p (%s), not B's hook %p; "
+                "object info %p (own %p)", v.frame, slot, slot == v.own ? "the original function: B's hook is gone" : "neither", v.hook_b,
+                (void*)info, (void*)v.info));
+            return;
+        }
+        std::string why{};
+        const auto b = vts_call_b(why);
+        if (b != 1) {
+            vts_finish("FAIL", fmt("%d frames after deleting state A, B's hook is in the slot but a call reached it %d times (want 1) %s", v.frame,
+                b, why.c_str()));
+            return;
+        }
+        fns->delete_script_state(v.b);
+        v.b = nullptr;
+        v.step = 4;
+        v.frame = 0;
+        break;
+    }
+
+    case 4: {
+        uintptr_t info{};
+        copy_guarded((uintptr_t)v.obj, &info, sizeof(info));
+        if (info != v.info) {
+            if (v.frame > VT_DELETE_FRAMES) {
+                vts_finish("FAIL", fmt("object info still %p (own %p) %d frames after deleting state B, the last hook on it", (void*)info,
+                    (void*)v.info, VT_DELETE_FRAMES));
+            }
+            return;
+        }
+        const auto ok = vt_slot(v.obj, v.index) == v.own;
+        vts_finish(ok ? "PASS" : "FAIL", fmt("B's hook stayed and fired after A's was removed; object info back %d frames after deleting B; slot %s",
+            v.frame, ok ? "its own function" : "NOT its own function"));
+        break;
+    }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // plugin_regression: a plugin's Lua state calling on the plugin's own thread while the main state calls
 // ----------------------------------------------------------------------------------------------------------------
 // A hook callback of a Lua state the plugin creates runs on whatever thread calls the hooked method, under that
@@ -3575,6 +3810,11 @@ void on_pre_update() {
         vt_keep_step();
     }
 
+    // After the vtable test above, so the two never hook at the same time. g_vts_done as g_vt_done.
+    if (g_vt_done && !g_vts_done && g_stage.load() == Stage::WaitLua) {
+        vt_shared_step();
+    }
+
     // g_ts_done is set only once the test has recorded its result: on_present writes the file as soon as it sees it.
     if (!g_ts_done && g_stage.load() == Stage::TwoStates) {
         two_states_step();
@@ -3660,7 +3900,7 @@ void on_present() {
         // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames, for the game's
         // first GUI element (MH Wilds draws none for 480 to 540 frames after the scripts load), at most 1800 frames, and
         // for the managed frame thread, at most MANAGED_FRAME_BOUND frames after that.
-        if (g_hooks_tested && g_ms_done && g_vt_done && (lua_suites_done() || g_stage_frame > 3000) &&
+        if (g_hooks_tested && g_ms_done && g_vt_done && g_vts_done && (lua_suites_done() || g_stage_frame > 3000) &&
             (g_gui_draw_frame.samples > 0 || g_stage_frame > 1800) && (g_mf_done || g_stage_frame > 3000 + MANAGED_FRAME_BOUND)) {
             if (g_mf_done) {
                 for (const auto& [suite, r] : g_mf_results) suite->set(r.name, r.status.c_str(), r.detail);
