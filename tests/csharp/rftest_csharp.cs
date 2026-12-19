@@ -1496,5 +1496,95 @@ public class RfUnloadSinglePluginC {
                 }
             }
         });
+
+        // The callbacks half of the same order: a plugin's [Callback] method must be unsubscribed before PluginExitPoint
+        // runs. The exit point raises InitializeLog.Pre itself (TriggerPre, the method the native entry callback calls) and
+        // counts only its own handler's calls on its own thread, so a game call of the entry on another thread cannot count.
+        Test("PluginManager.UnloadPlugins unsubscribes callbacks before invoking PluginExitPoint", () => {
+            var rfAsm = typeof(REFrameworkNET.API).Assembly;
+            var pmType = rfAsm.GetType("REFrameworkNET.PluginManager", true);
+            var psType = rfAsm.GetType("REFrameworkNET.PluginManager+PluginState", true);
+            var deps = (List<Assembly>)pmType.GetField("s_dependencies", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            var statesField = pmType.GetField("s_plugin_states", BindingFlags.Static | BindingFlags.NonPublic);
+            var unloadPluginsM = pmType.GetMethod("UnloadPlugins", BindingFlags.Static | BindingFlags.NonPublic);
+            var triggerPreM = typeof(InitializeLog).GetMethod("TriggerPre", BindingFlags.Static | BindingFlags.NonPublic);
+            Check(deps != null && statesField != null && unloadPluginsM != null && triggerPreM != null, "PluginManager / InitializeLog reflection members missing");
+
+            var statesList = (IList)statesField.GetValue(null);
+            var savedStates = new List<object>();
+            foreach (var item in statesList) savedStates.Add(item);
+            var tempFiles = new List<string>();
+
+            const string srcD = @"
+using System;
+using System.Reflection;
+using REFrameworkNET;
+using REFrameworkNET.Attributes;
+using REFrameworkNET.Callbacks;
+
+public class RfUnloadCallbackPluginD {
+    [PluginEntryPoint]
+    public static void Entry() {}
+
+    [Callback(typeof(InitializeLog), CallbackType.Pre)]
+    public static void OnInitializeLog() {
+        var tid = AppDomain.CurrentDomain.GetData(""rftest_unload_tid"");
+        if (tid is int t && t == Environment.CurrentManagedThreadId) {
+            int cur = AppDomain.CurrentDomain.GetData(""rftest_unload_d"") is int n ? n : 0;
+            AppDomain.CurrentDomain.SetData(""rftest_unload_d"", cur + 1);
+        }
+    }
+
+    [PluginExitPoint]
+    public static void Exit() {
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitD_ran"", true);
+        AppDomain.CurrentDomain.SetData(""rftest_unload_tid"", Environment.CurrentManagedThreadId);
+        try {
+            typeof(InitializeLog).GetMethod(""TriggerPre"", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
+        } finally {
+            AppDomain.CurrentDomain.SetData(""rftest_unload_tid"", null);
+        }
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitD_d"", AppDomain.CurrentDomain.GetData(""rftest_unload_d""));
+    }
+}";
+
+            AppDomain.CurrentDomain.SetData("rftest_unload_d", 0);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitD_ran", false);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitD_d", -1);
+            AppDomain.CurrentDomain.SetData("rftest_unload_tid", null);
+
+            try {
+                var stateD = CompileAndLoadTempPlugin("unload_d", srcD, pmType, psType, deps, tempFiles);
+
+                AppDomain.CurrentDomain.SetData("rftest_unload_tid", Environment.CurrentManagedThreadId);
+                try {
+                    triggerPreM.Invoke(null, null);
+                } finally {
+                    AppDomain.CurrentDomain.SetData("rftest_unload_tid", null);
+                }
+                int dBefore = AppDomain.CurrentDomain.GetData("rftest_unload_d") is int d0 ? d0 : 0;
+                Eq(dBefore, 1, "positive control: PluginD InitializeLog callback fired before unload");
+
+                AppDomain.CurrentDomain.SetData("rftest_unload_d", 0);
+                statesList.Clear();
+                statesList.Add(stateD);
+                unloadPluginsM.Invoke(null, null);
+
+                bool exitDRan = AppDomain.CurrentDomain.GetData("rftest_unload_exitD_ran") is bool ran && ran;
+                int dDuringExit = AppDomain.CurrentDomain.GetData("rftest_unload_exitD_d") is int d1 ? d1 : -1;
+                Check(exitDRan, "PluginD PluginExitPoint ran");
+                Eq(dDuringExit, 0, "PluginD InitializeLog callback fired during its PluginExitPoint (still subscribed during teardown)");
+                return $"before={dBefore} duringExitD={dDuringExit}";
+            } finally {
+                statesList.Clear();
+                foreach (var item in savedStates) statesList.Add(item);
+                foreach (var k in new[] { "rftest_unload_tid", "rftest_unload_d", "rftest_unload_exitD_ran", "rftest_unload_exitD_d" }) {
+                    AppDomain.CurrentDomain.SetData(k, null);
+                }
+                foreach (var f in tempFiles) {
+                    try { File.Delete(f); } catch {}
+                }
+            }
+        });
     }
 }
