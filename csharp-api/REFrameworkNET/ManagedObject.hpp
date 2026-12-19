@@ -273,6 +273,7 @@ public:
     }
 
     void ReleaseIfGlobalized() {
+        // A weak wrapper can outlive its native object; do not read m_object (e.g. get_ref_count).
         if (m_object == nullptr || m_weak || !m_initialized) {
             return;
         }
