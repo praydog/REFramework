@@ -307,11 +307,13 @@ public class RfTestCsharp {
         new FinalizerBlocker(entered, release);
     }
 
+    // The wrapper CreateManagedArray returns is made while the array is a local, so it is not cached; Globalize() on it
+    // makes the array global and holds its reference for as long as the caller keeps that wrapper (keep).
     [MethodImpl(MethodImplOptions.NoInlining)]
-    static ulong CreateGlobalizedObjectInHolder(TypeDefinition objectT, Method setValue, ManagedObject holder) {
+    static ulong CreateGlobalizedObject(TypeDefinition objectT, out ManagedObject keep) {
         var inner = objectT.CreateManagedArray(1);
         Check(inner != null, "CreateManagedArray(System.Object, 1) returned null");
-        setValue.Invoke(holder, new object[] { inner, 0 });
+        keep = inner.Globalize();
         return inner.GetAddress();
     }
 
@@ -373,17 +375,17 @@ public class RfTestCsharp {
         // evict the newer live wrapper from ManagedObject::Cache.
         Test("finalizing an old ManagedObject wrapper does not evict a newer cached wrapper", () => {
             var objectT = Type("System.Object");
-            var setValue = Find("System.Array", "SetValue(System.Object, System.Int32)");
-            var holder = objectT.CreateManagedArray(1).Globalize();
-            Check(holder != null, "CreateManagedArray holder");
 
-            // Store inner inside holder so RE Engine keeps it globalized (ref_count >= 1) independently of C# wrappers.
-            var addr = CreateGlobalizedObjectInHolder(objectT, setValue, holder);
+            // keep holds the object's reference, so RE Engine keeps it globalized (ref_count >= 1) independently of the
+            // cached wrappers below.
+            var addr = CreateGlobalizedObject(objectT, out var keep);
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
             GC.WaitForPendingFinalizers();
 
-            using var entered = new ManualResetEventSlim(false);
-            using var release = new ManualResetEventSlim(false);
+            // Not disposed: if the blocker runs only after this test returned, it must still find both events usable
+            // (an ObjectDisposedException on the finalizer thread ends the game).
+            var entered = new ManualResetEventSlim(false);
+            var release = new ManualResetEventSlim(false);
             ManagedObject w2 = null;
             ManagedObject w3 = null;
             try {
@@ -410,7 +412,7 @@ public class RfTestCsharp {
             w3 = ManagedObject.ToManagedObject(addr);
             bool same = ReferenceEquals(w2, w3);
             GC.KeepAlive(w2);
-            GC.KeepAlive(holder);
+            GC.KeepAlive(keep);
 
             Check(same, $"live cached wrapper for 0x{addr:X} was evicted by old wrapper's ReturnToPool()");
             return $"cached wrapper for 0x{addr:X} preserved across old wrapper finalization";
