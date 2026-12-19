@@ -258,6 +258,11 @@ function Install-Suites {
         [IO.File]::WriteAllText($target, "rftest -Scenario ${Scenario}: the link's target, which the game may not read`n")
         New-Item -ItemType SymbolicLink -Path $DeniedLink -Target $target | Out-Null
         Set-Content -LiteralPath (Join-Path $State 'denied-link-created.txt') -Value ''
+        # The user may change the folder's permissions, so Uninstall can take the deny entry off again from a token that is
+        # not the folder's owner: an elevated Install makes the folder Administrators', and a later Uninstall from a
+        # non-elevated shell otherwise can neither remove the entry nor list the folder to delete it.
+        & icacls $DeniedDir /grant "$($env:USERNAME):(WDAC)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls could not let $env:USERNAME change the permissions of $DeniedDir" }
         & icacls $DeniedDir /deny "$($env:USERNAME):(OI)(CI)(RD,RA,REA,X)" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls could not deny $env:USERNAME access to $DeniedDir" }
     }
