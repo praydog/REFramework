@@ -1583,8 +1583,16 @@ static void log_submit_descriptor_once(int64_t descriptor, uintptr_t first_entry
     }
 }
 
-static std::unordered_map<int64_t, uintptr_t>& get_submit_descriptor_original_func_ptrs() {
-    static std::unordered_map<int64_t, uintptr_t> original_func_ptrs{};
+// The function last seen in a job entry (+0x08), with the context (+0x10) and argument (+0x18) of the job it ran:
+// the engine reuses job entries for other jobs, and another job's function must not run with this job's data (#1902).
+struct SubmitDescriptorJob {
+    uintptr_t func_ptr{};
+    uintptr_t context{};
+    uintptr_t argument{};
+};
+
+static std::unordered_map<int64_t, SubmitDescriptorJob>& get_submit_descriptor_original_func_ptrs() {
+    static std::unordered_map<int64_t, SubmitDescriptorJob> original_func_ptrs{};
     return original_func_ptrs;
 }
 
@@ -1593,7 +1601,8 @@ static std::shared_mutex& get_submit_descriptor_original_func_ptrs_mutex() {
     return original_func_ptrs_mutex;
 }
 
-static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
+// 0 unless the entry last ran a function for this same job (context and argument).
+static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t context, uintptr_t argument) {
     if (descriptor == 0) {
         return 0;
     }
@@ -1602,8 +1611,8 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
         std::shared_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
         auto& original_func_ptrs = get_submit_descriptor_original_func_ptrs();
         auto it = original_func_ptrs.find(descriptor);
-        if (it != original_func_ptrs.end()) {
-            return it->second;
+        if (it != original_func_ptrs.end() && it->second.context == context && it->second.argument == argument) {
+            return it->second.func_ptr;
         }
     } catch (...) {
     }
@@ -1611,18 +1620,18 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
     return 0;
 }
 
-static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr) {
+static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr, uintptr_t context, uintptr_t argument) {
     if (descriptor == 0 || func_ptr == 0) {
         return;
     }
 
     try {
-        if (get_submit_descriptor_original_func_ptr(descriptor) == func_ptr) {
+        if (get_submit_descriptor_original_func_ptr(descriptor, context, argument) == func_ptr) {
             return; // Only incur cost of a shared mutex.
         }
 
         std::unique_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        get_submit_descriptor_original_func_ptrs()[descriptor] = func_ptr;
+        get_submit_descriptor_original_func_ptrs()[descriptor] = SubmitDescriptorJob{func_ptr, context, argument};
     } catch (...) {
     }
 }
@@ -1644,8 +1653,11 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
 
     if (first_entry) {
         __try {
+            const auto context = *reinterpret_cast<uintptr_t*>(first_entry + 0x10);
+            const auto argument = *reinterpret_cast<uintptr_t*>(first_entry + 0x18);
+
             if (func_ptr && *reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-                const auto original_func_ptr = get_submit_descriptor_original_func_ptr(first_entry);
+                const auto original_func_ptr = get_submit_descriptor_original_func_ptr(first_entry, context, argument);
 
                 if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                     *reinterpret_cast<uintptr_t*>(first_entry + 8) = original_func_ptr;
@@ -1660,7 +1672,7 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
             }
 
             if (func_ptr) {
-                remember_submit_descriptor_original_func_ptr(first_entry, func_ptr);
+                remember_submit_descriptor_original_func_ptr(first_entry, func_ptr, context, argument);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             SPDLOG_WARN("[IntegrityCheckBypass]: Exception caught while checking integrity job submission. Descriptor: 0x{:X}", descriptor);
@@ -1690,10 +1702,14 @@ void validate_job_func(SafetyHookContext& ctx) {
     }
 
     __try {
+        const auto entry = disasm_utils::get_register_value(ctx, reg);
+        const auto context = *(uintptr_t*)(entry + 0x10);
+        const auto argument = *(uintptr_t*)(entry + 0x18);
+
         // UD2
         if (*reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-            // if we already have a cached original, restore it to prevent crashes.
-            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg));
+            // if we already have a cached original for this same job, restore it to prevent crashes.
+            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(entry, context, argument);
             if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                 ctx.rax = original_func_ptr;
                 *(uintptr_t*)(disasm_utils::get_register_value(ctx, reg) + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
@@ -1704,7 +1720,7 @@ void validate_job_func(SafetyHookContext& ctx) {
             }
         } else {
             // also cache the original here for later.
-            remember_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg), func_ptr);
+            remember_submit_descriptor_original_func_ptr(entry, func_ptr, context, argument);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
