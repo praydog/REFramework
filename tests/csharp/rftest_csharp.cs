@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -288,6 +289,32 @@ public class RfTestCsharp {
         return detail;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static object[] MakeTempAddArgs(TypeDefinition vec3, out WeakReference<REFrameworkNET.ValueType> wr) {
+        var a = new REFrameworkNET.ValueType(vec3);
+        WriteF(Addr(a), 1.0f); WriteF(Addr(a) + 4, 2.0f); WriteF(Addr(a) + 8, 3.0f);
+        wr = new WeakReference<REFrameworkNET.ValueType>(a);
+        var b = new REFrameworkNET.ValueType(vec3);
+        WriteF(Addr(b), 4.0f); WriteF(Addr(b) + 4, 5.0f); WriteF(Addr(b) + 8, 6.0f);
+        return new object[] { a, b };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static InvokeRet InvokeAddWithTempArgs(Method add, TypeDefinition vec3, out WeakReference<REFrameworkNET.ValueType> wr) {
+        return add.Invoke(null, MakeTempAddArgs(vec3, out wr));
+    }
+
+    // A new ValueType allocated after padding that nothing keeps, so a compacting collection has room to move it.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static REFrameworkNET.ValueType PaddedValueType(TypeDefinition t) {
+        var pad = new byte[64][];
+        for (int i = 0; i < pad.Length; i++) pad[i] = new byte[256];
+        GC.KeepAlive(pad);
+        return new REFrameworkNET.ValueType(t);
+    }
+
+    static string Hex(List<ulong> values) => string.Join(", ", values.ConvertAll(v => "0x" + v.ToString("X")));
+
     static void RunTests() {
         var tdb = TDB.Get();
 
@@ -381,6 +408,47 @@ public class RfTestCsharp {
             return null;
         });
 
+        // ValueType.Ptr() / GetAddress() expose a raw pointer to the backing byte[] for native calls and field writes.
+        // Without pinning the backing array for the ValueType's lifetime (e.g. on the Pinned Object Heap), a compacting
+        // GC relocates m_data and invalidates any address obtained before collection.
+        Test("ValueType address stays fixed across compacting GC", () => {
+            var vec3 = Type("via.vec3");
+            const int count = 32;
+            var garbage = new List<byte[]>(count);
+            var values = new REFrameworkNET.ValueType[count];
+            var before = new ulong[count];
+
+            for (int i = 0; i < count; i++) {
+                // Allocate disposable padding before each ValueType so Gen0 compaction has free space to slide into.
+                garbage.Add(new byte[256]);
+                var v = new REFrameworkNET.ValueType(vec3);
+                WriteF(Addr(v), i + 1.5f);
+                values[i] = v;
+                before[i] = v.GetAddress();
+            }
+
+            garbage.Clear();
+            garbage = null;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+
+            int moved = 0;
+            string firstMove = null;
+            for (int i = 0; i < count; i++) {
+                var after = values[i].GetAddress();
+                if (after != before[i]) {
+                    if (firstMove == null) firstMove = $"[{i}] 0x{before[i]:X} -> 0x{after:X}";
+                    moved++;
+                }
+                Eq(ReadF(Addr(values[i])), i + 1.5f, $"value[{i}].x after GC");
+            }
+            GC.KeepAlive(values);
+
+            var detail = $"{moved} of {count} ValueTypes moved across compacting GC" +
+                         (firstMove != null ? $" (first: {firstMove})" : "");
+            Eq(moved, 0, detail);
+            return detail;
+        });
+
         Test("MethodHook: args, changing an arg, replacing the return", () => {
             var max = Find("System.Math", "Max(System.Int32, System.Int32)");
             uint seenA = 0, seenB = 0;
@@ -445,6 +513,119 @@ public class RfTestCsharp {
 
         PrimitiveArgumentTests();
         NumberArgumentTests();
+
+        // ValueType arguments are passed to m_method->invoke() as raw pointers in args2[].
+        // Without keeping args alive across m_method->invoke(), Release JIT can treat args as dead
+        // after reading args->Length, letting GC collect a temporary ValueType while native code
+        // is still reading its buffer.
+        Test("ValueType argument stays alive during native Method.Invoke", () => {
+            var vec3 = Type("via.vec3");
+            var add = Find("via.vec3", "op_Addition(via.vec3, via.vec3)");
+            WeakReference<REFrameworkNET.ValueType> tracked = null;
+            bool fired = false;
+            bool aliveInHook = false;
+
+            add.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_arg_lifetime") return PreHookResult.Continue;
+                fired = true;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                aliveInHook = tracked != null && tracked.TryGetTarget(out REFrameworkNET.ValueType unused);
+                // If already collected, skip the original so native code does not read freed memory.
+                return aliveInHook ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+
+            t_armed = "vt_arg_lifetime";
+            InvokeRet r;
+            try {
+                r = InvokeAddWithTempArgs(add, vec3, out tracked);
+            } finally {
+                t_armed = null;
+            }
+
+            Check(fired, "pre-hook on via.vec3.op_Addition fired");
+            Check(aliveInHook, "temporary ValueType argument was collected by GC while Method.Invoke was still running");
+            var x = BitConverter.ToSingle(BitConverter.GetBytes(r.DWord), 0);
+            Eq(x, 5.0f, "op_Addition result x");
+            return "ValueType argument stayed rooted across forced GC inside native invoke";
+        });
+
+        // Method.Invoke gives the engine a ValueType argument as the address of the value's data (Ptr()), and the engine
+        // reads or writes the value there while the call runs. A garbage collection during the call (forced here from a
+        // pre-hook of the called method; an allocation in any C# hook, or another thread's collection while this one is
+        // in native code, does the same) must not move that data, or the original reads or writes the place it was moved
+        // from. The ValueTypes stay referenced by the test, so these test where the data is, not whether it is alive
+        // (the test above). Padding allocated before each ValueType and dropped gives a compacting collection room to
+        // slide it. When the data moved, the hook skips the original, so an unfixed build never touches the old place.
+        Test("a ValueType argument stays where the engine reads it when a GC runs inside the call", () => {
+            var vec3 = Type("via.vec3");
+            var add = Find("via.vec3", "op_Addition(via.vec3, via.vec3)");
+            var a = PaddedValueType(vec3);
+            var b = PaddedValueType(vec3);
+            WriteF(Addr(a), 1); WriteF(Addr(a) + 4, 2); WriteF(Addr(a) + 8, 3);
+            WriteF(Addr(b), 4); WriteF(Addr(b) + 4, 5); WriteF(Addr(b) + 8, 6);
+            ulong aBefore = a.GetAddress(), bBefore = b.GetAddress(), aAfter = 0, bAfter = 0;
+            var given = new List<ulong>();
+            bool fired = false;
+            add.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_move_arg") return PreHookResult.Continue;
+                fired = true;
+                foreach (var v in args) given.Add(v);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                aAfter = a.GetAddress(); bAfter = b.GetAddress();
+                return aAfter == aBefore && bAfter == bBefore ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+            t_armed = "vt_move_arg";
+            InvokeRet r;
+            try {
+                r = add.Invoke(null, new object[] { a, b });
+            } finally {
+                t_armed = null;
+            }
+            var detail = $"a 0x{aBefore:X} -> 0x{aAfter:X}, b 0x{bBefore:X} -> 0x{bAfter:X}; hook args {Hex(given)}";
+            Check(fired, "the hook fired for the test's own call");
+            Check(given.Contains(aBefore) && given.Contains(bBefore), "the original gets the ValueTypes' own addresses (" + detail + ")");
+            Eq(aAfter, aBefore, "a's data address after the GC, the address the original reads (" + detail + ")");
+            Eq(bAfter, bBefore, "b's data address after the GC, the address the original reads (" + detail + ")");
+            var bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref r, 1));
+            var sum = $"{BitConverter.ToSingle(bytes.Slice(0, 4))} {BitConverter.ToSingle(bytes.Slice(4, 4))} {BitConverter.ToSingle(bytes.Slice(8, 4))}";
+            Eq(sum, "5 7 9", "op_Addition((1 2 3), (4 5 6))");
+            GC.KeepAlive(a); GC.KeepAlive(b);
+            return detail;
+        });
+
+        // Int32's TryParse: every game has it (DD2 has no Single.TryParse, MMSF no Double.TryParse).
+        Test("an out ValueType stays where the engine writes it when a GC runs inside the call", () => {
+            var parse = Find("System.Int32", "TryParse(System.String, System.Int32)");
+            var output = PaddedValueType(Type("System.Int32"));
+            ulong before = output.GetAddress(), after = 0;
+            var given = new List<ulong>();
+            bool fired = false;
+            parse.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_move_out") return PreHookResult.Continue;
+                fired = true;
+                foreach (var v in args) given.Add(v);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                after = output.GetAddress();
+                return after == before ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+            t_armed = "vt_move_out";
+            bool ok;
+            try {
+                ok = parse.Invoke(null, new object[] { "-123456789", output }).Byte != 0;
+            } finally {
+                t_armed = null;
+            }
+            var detail = $"out 0x{before:X} -> 0x{after:X}; hook args {Hex(given)}";
+            Check(fired, "the hook fired for the test's own call");
+            Check(given.Contains(before), "the original gets the ValueType's own address (" + detail + ")");
+            Eq(after, before, "the out ValueType's data address after the GC, the address the original writes (" + detail + ")");
+            Check(ok, "TryParse(\"-123456789\") returned true");
+            Eq(Marshal.ReadInt32(Addr(output)), -123456789, "the value TryParse wrote to the out ValueType");
+            GC.KeepAlive(output);
+            return detail;
+        });
     }
 
     // ---------------------------------------------------------------------------------------------------------------

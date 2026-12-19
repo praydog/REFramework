@@ -8,9 +8,9 @@ public ref class ValueType : public UnifiedObject {
 public:
     ValueType(TypeDefinition^ t) 
     {
-        m_data = gcnew array<uint8_t>(t->ValueTypeSize);
+        // Allocate on the Pinned Object Heap so Ptr()/GetAddress() remains valid across GC compaction.
+        m_data = System::GC::AllocateArray<uint8_t>(static_cast<int32_t>(t->ValueTypeSize), true);
         m_type = t;
-        pin_ptr<uint8_t> data = &m_data[0];
     }
 
     /// <returns>The type of the object</returns>
@@ -20,6 +20,7 @@ public:
 
     /// <returns>The address of the object as a void* pointer</returns>
     virtual void* Ptr() override {
+        // m_data lives on the Pinned Object Heap, so this address stays fixed for its lifetime.
         pin_ptr<uint8_t> data = &m_data[0];
         return data;
     }
