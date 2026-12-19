@@ -4,9 +4,11 @@
 // Uses the untyped API (TDB lookups, Method.Invoke, MethodHook) and System.* / via.* types common to every RE Engine
 // game, so the same file runs in every supported game. The one generated typed proxy it calls is looked up by reflection.
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -286,6 +288,51 @@ public class RfTestCsharp {
         Eq(after, 0, "unheld array count right after the frame's end (" + detail + ")");
         Eq(keepAfter, 1, "kept array count right after the frame's end (" + detail + ")");
         return detail;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static object CompileAndLoadTempPlugin(string prefix, string source, Type pmType, Type psType, List<Assembly> deps, List<string> tempFiles) {
+        Assembly compilerAsm = null;
+        foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) {
+            if (a.GetType("REFrameworkNET.Compiler", false) != null) {
+                compilerAsm = a;
+                break;
+            }
+        }
+        Check(compilerAsm != null, "REFrameworkNET.Compiler assembly not found");
+        var compilerType = compilerAsm.GetType("REFrameworkNET.Compiler", true);
+        var compileM = compilerType.GetMethod("Compile", BindingFlags.Public | BindingFlags.Static);
+        Check(compileM != null, "REFrameworkNET.Compiler.Compile not found");
+
+        var path = Path.Combine(Path.GetTempPath(), $"rftest_{prefix}_{Guid.NewGuid():N}.cs");
+        File.WriteAllText(path, source);
+        tempFiles.Add(path);
+
+        var bytecode = (byte[])compileM.Invoke(null, new object[] { path, typeof(REFrameworkNET.API).Assembly, deps });
+        Check(bytecode != null && bytecode.Length > 0, $"Compiler.Compile returned null/empty for {prefix}");
+
+        var psCtor = psType.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(string), typeof(bool) }, null);
+        Check(psCtor != null, "PluginState(string, bool) constructor not found");
+        var state = psCtor.Invoke(new object[] { path, true });
+
+        var lcField = psType.GetField("load_context", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var assemField = psType.GetField("assembly", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var triggerLoadM = pmType.GetMethod("TriggerPluginLoad", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        Check(lcField != null && assemField != null && triggerLoadM != null, "PluginState/PluginManager reflection members missing");
+
+        var lc = lcField.GetValue(state);
+        var loadFromStreamM = lc.GetType().GetMethod("LoadFromStream", new[] { typeof(Stream) });
+        Check(loadFromStreamM != null, "LoadFromStream(Stream) not found");
+        Assembly loaded;
+        using (var ms = new MemoryStream(bytecode)) {
+            loaded = (Assembly)loadFromStreamM.Invoke(lc, new object[] { ms });
+        }
+        Check(loaded != null, $"LoadFromStream returned null for {prefix}");
+        assemField.SetValue(state, loaded);
+
+        var ok = (bool)triggerLoadM.Invoke(null, new object[] { state });
+        Check(ok, $"TriggerPluginLoad returned false for {prefix}");
+        return state;
     }
 
     static void RunTests() {
@@ -1185,6 +1232,269 @@ public class RfTestCsharp {
                 } });
             }
             return RunRows(rows);
+        });
+
+        // PluginManager.UnloadPlugins teardown ordering (two temp plugins compiled and loaded cleanly via PluginManager):
+        // Phase 1 must unsubscribe all callbacks and MethodHooks across every plugin BEFORE Phase 2 calls PluginExitPoint,
+        // so PluginA's exit code cannot re-enter hooks belonging to PluginA or PluginB.
+        Test("PluginManager.UnloadPlugins unsubscribes hooks before invoking PluginExitPoint", () => {
+            var rfAsm = typeof(REFrameworkNET.API).Assembly;
+            var pmType = rfAsm.GetType("REFrameworkNET.PluginManager", true);
+            var psType = rfAsm.GetType("REFrameworkNET.PluginManager+PluginState", true);
+            var deps = (List<Assembly>)pmType.GetField("s_dependencies", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            var statesField = pmType.GetField("s_plugin_states", BindingFlags.Static | BindingFlags.NonPublic);
+            var unloadPluginsM = pmType.GetMethod("UnloadPlugins", BindingFlags.Static | BindingFlags.NonPublic);
+            Check(deps != null && statesField != null && unloadPluginsM != null, "PluginManager reflection members missing");
+
+            var statesList = (IList)statesField.GetValue(null);
+            var savedStates = new List<object>();
+            foreach (var item in statesList) savedStates.Add(item);
+            var tempFiles = new List<string>();
+
+            var maxM = Find("System.Math", "Max(System.Int32, System.Int32)");
+            string HookSource(string cls, string key, string exitBody) => $@"
+using System;
+using REFrameworkNET;
+using REFrameworkNET.Attributes;
+
+public class {cls} {{
+    [PluginEntryPoint]
+    public static void Entry() {{
+        TDB.Get().FindType(""System.Math"").FindMethod(""Max(System.Int32, System.Int32)"").AddHook(false).AddPre(OnMaxPre);
+    }}
+
+    static PreHookResult OnMaxPre(Span<ulong> args) {{
+        var tid = AppDomain.CurrentDomain.GetData(""rftest_unload_tid"");
+        if (tid is int t && t == Environment.CurrentManagedThreadId) {{
+            int cur = AppDomain.CurrentDomain.GetData(""{key}"") is int n ? n : 0;
+            AppDomain.CurrentDomain.SetData(""{key}"", cur + 1);
+        }}
+        return PreHookResult.Continue;
+    }}
+
+    [PluginExitPoint]
+    public static void Exit() {{
+        {exitBody}
+    }}
+}}";
+            const string srcA = @"
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitA_ran"", true);
+        AppDomain.CurrentDomain.SetData(""rftest_unload_tid"", Environment.CurrentManagedThreadId);
+        try {
+            var m = TDB.Get().FindType(""System.Math"").FindMethod(""Max(System.Int32, System.Int32)"");
+            m.Invoke(null, new object[] { 3, 7 });
+        } finally {
+            AppDomain.CurrentDomain.SetData(""rftest_unload_tid"", null);
+        }
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitA_a"", AppDomain.CurrentDomain.GetData(""rftest_unload_a""));
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitA_b"", AppDomain.CurrentDomain.GetData(""rftest_unload_b""));";
+
+            AppDomain.CurrentDomain.SetData("rftest_unload_a", 0);
+            AppDomain.CurrentDomain.SetData("rftest_unload_b", 0);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitA_ran", false);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitA_a", -1);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitA_b", -1);
+            AppDomain.CurrentDomain.SetData("rftest_unload_tid", null);
+
+            try {
+                var stateA = CompileAndLoadTempPlugin("unload_a", HookSource("RfUnloadPluginA", "rftest_unload_a", srcA), pmType, psType, deps, tempFiles);
+                var stateB = CompileAndLoadTempPlugin("unload_b", HookSource("RfUnloadPluginB", "rftest_unload_b", ""), pmType, psType, deps, tempFiles);
+
+                AppDomain.CurrentDomain.SetData("rftest_unload_tid", Environment.CurrentManagedThreadId);
+                try {
+                    maxM.Invoke(null, new object[] { 3, 7 });
+                } finally {
+                    AppDomain.CurrentDomain.SetData("rftest_unload_tid", null);
+                }
+                int aBefore = AppDomain.CurrentDomain.GetData("rftest_unload_a") is int a0 ? a0 : 0;
+                int bBefore = AppDomain.CurrentDomain.GetData("rftest_unload_b") is int b0 ? b0 : 0;
+                Eq(aBefore, 1, "positive control: PluginA Math.Max hook fired before unload");
+                Eq(bBefore, 1, "positive control: PluginB Math.Max hook fired before unload");
+
+                AppDomain.CurrentDomain.SetData("rftest_unload_a", 0);
+                AppDomain.CurrentDomain.SetData("rftest_unload_b", 0);
+
+                statesList.Clear();
+                statesList.Add(stateA);
+                statesList.Add(stateB);
+                unloadPluginsM.Invoke(null, null);
+
+                bool exitARan = AppDomain.CurrentDomain.GetData("rftest_unload_exitA_ran") is bool ran && ran;
+                int aDuringExit = AppDomain.CurrentDomain.GetData("rftest_unload_exitA_a") is int a1 ? a1 : -1;
+                int bDuringExit = AppDomain.CurrentDomain.GetData("rftest_unload_exitA_b") is int b1 ? b1 : -1;
+                Check(exitARan, "PluginA PluginExitPoint ran");
+                Eq(aDuringExit, 0, "PluginA hook fires during PluginA PluginExitPoint (still subscribed during teardown)");
+                Eq(bDuringExit, 0, "PluginB hook fires during PluginA PluginExitPoint (still subscribed during teardown)");
+                return $"before=({aBefore},{bBefore}) duringExitA=({aDuringExit},{bDuringExit})";
+            } finally {
+                statesList.Clear();
+                foreach (var item in savedStates) statesList.Add(item);
+                foreach (var k in new[] { "rftest_unload_tid", "rftest_unload_a", "rftest_unload_b", "rftest_unload_exitA_ran", "rftest_unload_exitA_a", "rftest_unload_exitA_b" }) {
+                    AppDomain.CurrentDomain.SetData(k, null);
+                }
+                foreach (var f in tempFiles) {
+                    try { File.Delete(f); } catch {}
+                }
+            }
+        });
+
+        // Phase 2 must invoke PluginExitPoint across every plugin BEFORE Phase 3 clears shared ManagedObject caches.
+        Test("PluginManager.UnloadPlugins keeps ManagedObject caches intact until all PluginExitPoints finish", () => {
+            var rfAsm = typeof(REFrameworkNET.API).Assembly;
+            var pmType = rfAsm.GetType("REFrameworkNET.PluginManager", true);
+            var psType = rfAsm.GetType("REFrameworkNET.PluginManager+PluginState", true);
+            var deps = (List<Assembly>)pmType.GetField("s_dependencies", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            var statesField = pmType.GetField("s_plugin_states", BindingFlags.Static | BindingFlags.NonPublic);
+            var unloadPluginsM = pmType.GetMethod("UnloadPlugins", BindingFlags.Static | BindingFlags.NonPublic);
+            Check(deps != null && statesField != null && unloadPluginsM != null, "PluginManager reflection members missing");
+
+            var statesList = (IList)statesField.GetValue(null);
+            var savedStates = new List<object>();
+            foreach (var item in statesList) savedStates.Add(item);
+            var tempFiles = new List<string>();
+
+            var liveObj = Type("System.Object").CreateManagedArray(1);
+            Check(liveObj != null, "CreateManagedArray(System.Object, 1) returned null");
+            liveObj.Globalize();
+            var liveAddr = liveObj.GetAddress();
+            var cachedObj = ManagedObject.ToManagedObject(liveAddr);
+            Check(cachedObj != null, "ManagedObject.ToManagedObject after Globalize returned null");
+            s_frameObjects.Add(liveObj);   // keep native array and initial wrapper alive across UnloadPlugins GC sweeps
+            s_frameObjects.Add(cachedObj); // keep cached WeakReference alive unless CleanupKnownCaches clears it
+
+            Check(object.ReferenceEquals(ManagedObject.ToManagedObject(liveAddr), cachedObj), "positive control: cachedObj cached before UnloadPlugins");
+
+            const string srcCacheA = @"
+using REFrameworkNET.Attributes;
+public class RfUnloadCachePluginA {
+    [PluginEntryPoint] public static void Entry() {}
+    [PluginExitPoint] public static void Exit() {}
+}";
+            const string srcCacheB = @"
+using System;
+using REFrameworkNET;
+using REFrameworkNET.Attributes;
+public class RfUnloadCachePluginB {
+    [PluginEntryPoint] public static void Entry() {}
+    [PluginExitPoint] public static void Exit() {
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitB_ran"", true);
+        var addrObj = AppDomain.CurrentDomain.GetData(""rftest_unload_cache_addr"");
+        var live = AppDomain.CurrentDomain.GetData(""rftest_unload_cache_obj"");
+        var fetched = addrObj is ulong addr ? ManagedObject.ToManagedObject(addr) : null;
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitB_same"", object.ReferenceEquals(fetched, live));
+    }
+}";
+
+            AppDomain.CurrentDomain.SetData("rftest_unload_cache_addr", liveAddr);
+            AppDomain.CurrentDomain.SetData("rftest_unload_cache_obj", cachedObj);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitB_ran", false);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitB_same", false);
+
+            try {
+                var stateA = CompileAndLoadTempPlugin("unload_cache_a", srcCacheA, pmType, psType, deps, tempFiles);
+                var stateB = CompileAndLoadTempPlugin("unload_cache_b", srcCacheB, pmType, psType, deps, tempFiles);
+
+                statesList.Clear();
+                statesList.Add(stateA);
+                statesList.Add(stateB);
+                unloadPluginsM.Invoke(null, null);
+
+                bool exitBRan = AppDomain.CurrentDomain.GetData("rftest_unload_exitB_ran") is bool ran && ran;
+                bool cacheIntact = AppDomain.CurrentDomain.GetData("rftest_unload_exitB_same") is bool same && same;
+                Check(exitBRan, "PluginB PluginExitPoint ran");
+                Check(cacheIntact, "ManagedObject.ToManagedObject returned cached wrapper in PluginB PluginExitPoint (cache was already cleared by an earlier plugin's Unload)");
+                return $"cacheIntactDuringExitB={cacheIntact}";
+            } finally {
+                statesList.Clear();
+                foreach (var item in savedStates) statesList.Add(item);
+                foreach (var k in new[] { "rftest_unload_cache_addr", "rftest_unload_cache_obj", "rftest_unload_exitB_ran", "rftest_unload_exitB_same" }) {
+                    AppDomain.CurrentDomain.SetData(k, null);
+                }
+                foreach (var f in tempFiles) {
+                    try { File.Delete(f); } catch {}
+                }
+            }
+        });
+
+        // Single-plugin PluginState.Unload must also unsubscribe hooks before calling PluginExitPoint.
+        Test("PluginState.Unload unsubscribes hooks before invoking PluginExitPoint", () => {
+            var rfAsm = typeof(REFrameworkNET.API).Assembly;
+            var pmType = rfAsm.GetType("REFrameworkNET.PluginManager", true);
+            var psType = rfAsm.GetType("REFrameworkNET.PluginManager+PluginState", true);
+            var deps = (List<Assembly>)pmType.GetField("s_dependencies", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            var unloadM = psType.GetMethod("Unload", BindingFlags.Instance | BindingFlags.NonPublic);
+            Check(deps != null && unloadM != null, "PluginState.Unload reflection members missing");
+
+            var tempFiles = new List<string>();
+            var maxM = Find("System.Math", "Max(System.Int32, System.Int32)");
+
+            const string srcC = @"
+using System;
+using REFrameworkNET;
+using REFrameworkNET.Attributes;
+
+public class RfUnloadSinglePluginC {
+    [PluginEntryPoint]
+    public static void Entry() {
+        TDB.Get().FindType(""System.Math"").FindMethod(""Max(System.Int32, System.Int32)"").AddHook(false).AddPre(OnMaxPre);
+    }
+
+    static PreHookResult OnMaxPre(Span<ulong> args) {
+        var tid = AppDomain.CurrentDomain.GetData(""rftest_unload_tid"");
+        if (tid is int t && t == Environment.CurrentManagedThreadId) {
+            int cur = AppDomain.CurrentDomain.GetData(""rftest_unload_c"") is int n ? n : 0;
+            AppDomain.CurrentDomain.SetData(""rftest_unload_c"", cur + 1);
+        }
+        return PreHookResult.Continue;
+    }
+
+    [PluginExitPoint]
+    public static void Exit() {
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitC_ran"", true);
+        AppDomain.CurrentDomain.SetData(""rftest_unload_tid"", Environment.CurrentManagedThreadId);
+        try {
+            var m = TDB.Get().FindType(""System.Math"").FindMethod(""Max(System.Int32, System.Int32)"");
+            m.Invoke(null, new object[] { 3, 7 });
+        } finally {
+            AppDomain.CurrentDomain.SetData(""rftest_unload_tid"", null);
+        }
+        AppDomain.CurrentDomain.SetData(""rftest_unload_exitC_c"", AppDomain.CurrentDomain.GetData(""rftest_unload_c""));
+    }
+}";
+
+            AppDomain.CurrentDomain.SetData("rftest_unload_c", 0);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitC_ran", false);
+            AppDomain.CurrentDomain.SetData("rftest_unload_exitC_c", -1);
+            AppDomain.CurrentDomain.SetData("rftest_unload_tid", null);
+
+            try {
+                var stateC = CompileAndLoadTempPlugin("unload_c", srcC, pmType, psType, deps, tempFiles);
+
+                AppDomain.CurrentDomain.SetData("rftest_unload_tid", Environment.CurrentManagedThreadId);
+                try {
+                    maxM.Invoke(null, new object[] { 3, 7 });
+                } finally {
+                    AppDomain.CurrentDomain.SetData("rftest_unload_tid", null);
+                }
+                int cBefore = AppDomain.CurrentDomain.GetData("rftest_unload_c") is int c0 ? c0 : 0;
+                Eq(cBefore, 1, "positive control: PluginC Math.Max hook fired before Unload");
+
+                AppDomain.CurrentDomain.SetData("rftest_unload_c", 0);
+                unloadM.Invoke(stateC, null);
+
+                bool exitCRan = AppDomain.CurrentDomain.GetData("rftest_unload_exitC_ran") is bool ran && ran;
+                int cDuringExit = AppDomain.CurrentDomain.GetData("rftest_unload_exitC_c") is int c1 ? c1 : -1;
+                Check(exitCRan, "PluginC PluginExitPoint ran");
+                Eq(cDuringExit, 0, "PluginC hook fired during PluginState.Unload PluginExitPoint (still subscribed during teardown)");
+                return $"before={cBefore} duringExitC={cDuringExit}";
+            } finally {
+                foreach (var k in new[] { "rftest_unload_tid", "rftest_unload_c", "rftest_unload_exitC_ran", "rftest_unload_exitC_c" }) {
+                    AppDomain.CurrentDomain.SetData(k, null);
+                }
+                foreach (var f in tempFiles) {
+                    try { File.Delete(f); } catch {}
+                }
+            }
         });
     }
 }
