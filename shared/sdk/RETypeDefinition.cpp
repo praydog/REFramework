@@ -934,7 +934,11 @@ static std::shared_mutex g_runtime_type_mtx{};
             fake_obj.holder = &holder;
             holder.t = this;
 
-            return get_type_method->call_safe<::REManagedObject*>(sdk::get_thread_context(), &fake_obj);
+            try {
+                return get_type_method->call_safe<::REManagedObject*>(sdk::get_thread_context(), &fake_obj);
+            } catch (const std::exception&) {
+                return nullptr;
+            }
         }
 
         return nullptr;
