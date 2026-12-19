@@ -323,6 +323,71 @@ public class RfTestCsharp {
         Check(w != null, "ManagedObject.ToManagedObject returned null for live globalized object");
     }
 
+    // ManagedObject::Cache<ManagedObject>'s dictionary (native address -> WeakReference to the cached wrapper), the cache
+    // ToManagedObject() looks wrappers up in. Read by reflection: the tests below check which addresses have an entry.
+    static System.Collections.IDictionary WrapperCache() {
+        var cacheT = typeof(ManagedObject).GetNestedType("Cache<REFrameworkNET::ManagedObject>", BindingFlags.Public | BindingFlags.NonPublic);
+        Check(cacheT != null, "ManagedObject has no nested type Cache<REFrameworkNET::ManagedObject>");
+        var impl = cacheT.GetField("s_impl", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+        Check(impl != null, "Cache<ManagedObject>.s_impl not found");
+        var dict = impl.GetType().GetField("cache", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(impl) as System.Collections.IDictionary;
+        Check(dict != null, "Cache<ManagedObject>.s_impl.cache not found");
+        return dict;
+    }
+
+    // The wrapper the cache entry for addr points to; null when there is no entry or its wrapper is dead.
+    static ManagedObject CachedTarget(System.Collections.IDictionary cache, ulong addr) {
+        return cache[addr] is WeakReference<ManagedObject> weak && weak.TryGetTarget(out var target) ? target : null;
+    }
+
+    static List<string> EntriesLeft(System.Collections.IDictionary cache, ulong[] addrs) {
+        var left = new List<string>();
+        foreach (var a in addrs) if (cache.Contains(a)) left.Add($"0x{a:X}");
+        return left;
+    }
+
+    static void CollectAndFinalize() {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+        GC.WaitForPendingFinalizers();
+    }
+
+    // n new System.Object[1] arrays, each made global by Globalize() on the wrapper CreateManagedArray returned. That
+    // wrapper was made while the array was a local, so it is not in the cache (checked); it holds the array's reference
+    // (keep, for the caller to keep alive) independently of the cached wrappers the tests make and drop.
+    // ToManagedObject() caches wrappers only for global objects.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong[] GlobalObjects(TypeDefinition objectT, System.Collections.IDictionary cache, int n, out ManagedObject[] keep) {
+        var addrs = new ulong[n];
+        keep = new ManagedObject[n];
+        for (int i = 0; i < n; i++) {
+            var arr = objectT.CreateManagedArray(1);
+            Check(arr != null, "CreateManagedArray(System.Object, 1) returned null");
+            keep[i] = arr.Globalize();
+            addrs[i] = arr.GetAddress();
+            Check(!cache.Contains(addrs[i]), $"the wrapper CreateManagedArray returned for 0x{addrs[i]:X} is in the cache");
+        }
+        return addrs;
+    }
+
+    // A cached wrapper for each address (checked in the cache), kept or dropped.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ManagedObject[] WrapCached(System.Collections.IDictionary cache, ulong[] addrs) {
+        var ws = new ManagedObject[addrs.Length];
+        for (int i = 0; i < addrs.Length; i++) {
+            ws[i] = ManagedObject.ToManagedObject(addrs[i]);
+            Check(ws[i] != null, $"ToManagedObject(0x{addrs[i]:X}) returned null");
+            Check(ReferenceEquals(CachedTarget(cache, addrs[i]), ws[i]), $"ToManagedObject(0x{addrs[i]:X}) did not cache its wrapper");
+        }
+        return ws;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WrapCachedAndDropAll(System.Collections.IDictionary cache, ulong[] addrs) => WrapCached(cache, addrs);
+
+    // Wrappers a test disposed: Dispose() puts a wrapper into the pool with its finalizer suppressed, so they stay
+    // referenced for the rest of the run.
+    static readonly List<object> s_disposedWrappers = new();
+
     static void RunTests() {
         var tdb = TDB.Get();
 
@@ -416,6 +481,78 @@ public class RfTestCsharp {
 
             Check(same, $"live cached wrapper for 0x{addr:X} was evicted by old wrapper's ReturnToPool()");
             return $"cached wrapper for 0x{addr:X} preserved across old wrapper finalization";
+        });
+
+        // Control (passes on master too, #1925 review): with no newer wrapper for its address, a cached wrapper's finalizer
+        // still removes its cache entry, for each of 64 addresses, so finalized wrappers leave no entries behind.
+        Test("a finalized cached ManagedObject wrapper leaves no entry in the wrapper cache", () => {
+            var objectT = Type("System.Object");
+            var cache = WrapperCache();
+            var addrs = GlobalObjects(objectT, cache, 64, out var keep);
+            WrapCachedAndDropAll(cache, addrs);
+            CollectAndFinalize();
+            var left = EntriesLeft(cache, addrs);
+            GC.KeepAlive(keep);
+            Check(left.Count == 0, $"{left.Count} of 64 addresses still have a cache entry after their wrappers were finalized: {string.Join(", ", left)}");
+            return "64 of 64 entries removed";
+        });
+
+        // Controls (pass on master too, #1925 review) for the race the test above creates: in either case no cache entry is
+        // left once both wrappers of an address are finalized. 16 addresses whose newer wrapper is still alive when the
+        // old one is finalized (it is dropped afterwards), 16 whose newer wrapper is dead too by then.
+        Test("finalizing an old and a newer ManagedObject wrapper of one address leaves no entry in the wrapper cache", () => {
+            var objectT = Type("System.Object");
+            var cache = WrapperCache();
+            var addrs = GlobalObjects(objectT, cache, 32, out var keep);
+            var live = addrs[..16];
+            var dead = addrs[16..];
+            CollectAndFinalize();
+
+            // Not disposed: if the blocker runs only after this test, it must still find both events usable.
+            var entered = new ManualResetEventSlim(false);
+            var release = new ManualResetEventSlim(false);
+            ManagedObject[] newer = null;
+            try {
+                QueueFinalizerBlocker(entered, release);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                Check(entered.Wait(5000), "finalizer thread did not enter blocker within 5 s");
+                WrapCachedAndDropAll(cache, addrs); // the old wrappers
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                newer = WrapCached(cache, live);
+                WrapCachedAndDropAll(cache, dead);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+            } finally {
+                release.Set();
+            }
+            GC.WaitForPendingFinalizers();
+            var leftDead = EntriesLeft(cache, dead);
+            GC.KeepAlive(newer);
+            newer = null;
+            CollectAndFinalize();
+            var leftLive = EntriesLeft(cache, live);
+            GC.KeepAlive(keep);
+            Check(leftDead.Count == 0, $"{leftDead.Count} of 16 addresses whose old and newer wrappers were both dead still have a cache entry after both were finalized: {string.Join(", ", leftDead)}");
+            Check(leftLive.Count == 0, $"{leftLive.Count} of 16 addresses still have a cache entry after their newer wrapper was finalized too: {string.Join(", ", leftLive)}");
+            return "no entry left for 32 of 32 addresses";
+        });
+
+        // Control (passes on master too, #1925 review): Dispose() of a live cached wrapper runs ReturnToPool() while the
+        // cache entry still points to that wrapper, and must remove the entry, or ToManagedObject() would hand out the
+        // disposed wrapper, whose address Dispose() cleared.
+        Test("Dispose() of a cached ManagedObject wrapper removes its entry from the wrapper cache", () => {
+            var objectT = Type("System.Object");
+            var cache = WrapperCache();
+            var addr = GlobalObjects(objectT, cache, 1, out var keep)[0];
+            var w = WrapCached(cache, new[] { addr })[0];
+            w.Dispose();
+            var entry = cache.Contains(addr);
+            var again = ManagedObject.ToManagedObject(addr);
+            lock (s_disposedWrappers) { s_disposedWrappers.Add(w); s_disposedWrappers.Add(again); }
+            GC.KeepAlive(keep);
+            var detail = $"cache entry after Dispose: {entry}; ToManagedObject(0x{addr:X}) after Dispose returned address 0x{again?.GetAddress() ?? 0:X}";
+            Check(!entry, "the disposed wrapper's cache entry is still there (" + detail + ")");
+            Eq(again?.GetAddress() ?? 0, addr, "address of the wrapper ToManagedObject returns after Dispose (" + detail + ")");
+            return detail;
         });
 
         Test("Struct arguments and struct return (via.vec3.op_Addition)", () => {
