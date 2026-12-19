@@ -857,9 +857,20 @@ namespace sdk {
                 static auto runtime_type_t = sdk::find_type_definition("System.RuntimeType");
                 static auto get_TypeHandle = runtime_type_t->get_method("get_TypeHandle");
                 //auto type_handle = get_TypeHandle->call<::REManagedObject*>(sdk::get_thread_context(), runtime_type);
-                auto type_handle = (sdk::RETypeDefinition*)get_TypeHandle->invoke(runtime_type).ptr;
+                const auto type_handle_res = get_TypeHandle->invoke(runtime_type);
+                if (type_handle_res.exception_thrown || type_handle_res.ptr == nullptr) {
+                    return nullptr;
+                }
 
-                return alternative(sdk::get_thread_context(), type_handle, length, false);
+                try {
+                    sdk::SystemArray* result = nullptr;
+                    sdk::VMContext::safe_wrap("vm_create_managed_array", [&]() {
+                        result = alternative(sdk::get_thread_context(), (sdk::RETypeDefinition*)type_handle_res.ptr, length, false);
+                    });
+                    return result;
+                } catch (const std::exception&) {
+                    return nullptr;
+                }
             }
 
             static auto alternative2 = []() -> vm_create_managed_array_no_rank {
@@ -941,16 +952,31 @@ namespace sdk {
             if (alternative2 != nullptr) {
                 static auto runtime_type_t = sdk::find_type_definition("System.RuntimeType");
                 static auto get_TypeHandle = runtime_type_t->get_method("get_TypeHandle");
-                auto type_handle = (sdk::RETypeDefinition*)get_TypeHandle->invoke(runtime_type).ptr;
+                const auto type_handle_res = get_TypeHandle->invoke(runtime_type);
+                if (type_handle_res.exception_thrown || type_handle_res.ptr == nullptr) {
+                    return nullptr;
+                }
 
-                return alternative2(sdk::get_thread_context(), type_handle, length, false);
+                try {
+                    sdk::SystemArray* result = nullptr;
+                    sdk::VMContext::safe_wrap("vm_create_managed_array", [&]() {
+                        result = alternative2(sdk::get_thread_context(), (sdk::RETypeDefinition*)type_handle_res.ptr, length, false);
+                    });
+                    return result;
+                } catch (const std::exception&) {
+                    return nullptr;
+                }
             }
 
             spdlog::error("[VM::create_managed_array] Unable to find System.Array.CreateInstance method. This is unexpected.");
             return nullptr;
         }
 
-        return create_instance_method->call<sdk::SystemArray*>(sdk::get_thread_context(), runtime_type, length);
+        try {
+            return create_instance_method->call_safe<sdk::SystemArray*>(sdk::get_thread_context(), runtime_type, length);
+        } catch (const std::exception&) {
+            return nullptr;
+        }
     }
 
     sdk::Delegate* VM::create_delegate(sdk::RETypeDefinition* t, uint32_t num_methods) {
