@@ -595,9 +595,10 @@ public class RfTestCsharp {
             return detail;
         });
 
+        // Int32's TryParse: every game has it (DD2 has no Single.TryParse, MMSF no Double.TryParse).
         Test("an out ValueType stays where the engine writes it when a GC runs inside the call", () => {
-            var parse = Find("System.Single", "TryParse(System.String, System.Single)");
-            var output = PaddedValueType(Type("System.Single"));
+            var parse = Find("System.Int32", "TryParse(System.String, System.Int32)");
+            var output = PaddedValueType(Type("System.Int32"));
             ulong before = output.GetAddress(), after = 0;
             var given = new List<ulong>();
             bool fired = false;
@@ -612,7 +613,7 @@ public class RfTestCsharp {
             t_armed = "vt_move_out";
             bool ok;
             try {
-                ok = parse.Invoke(null, new object[] { "2.5", output }).Byte != 0;
+                ok = parse.Invoke(null, new object[] { "-123456789", output }).Byte != 0;
             } finally {
                 t_armed = null;
             }
@@ -620,8 +621,8 @@ public class RfTestCsharp {
             Check(fired, "the hook fired for the test's own call");
             Check(given.Contains(before), "the original gets the ValueType's own address (" + detail + ")");
             Eq(after, before, "the out ValueType's data address after the GC, the address the original writes (" + detail + ")");
-            Check(ok, "TryParse(\"2.5\") returned true");
-            Eq(ReadF(Addr(output)), 2.5f, "the value TryParse wrote to the out ValueType");
+            Check(ok, "TryParse(\"-123456789\") returned true");
+            Eq(Marshal.ReadInt32(Addr(output)), -123456789, "the value TryParse wrote to the out ValueType");
             GC.KeepAlive(output);
             return detail;
         });
