@@ -366,6 +366,17 @@ S:test("REManagedObject read_*/write_* reject values that run past the object", 
     H.eq(arr:read_qword(last - 7), 0x0102030405060708, "in-range qword write")
 end)
 
+-- sdk.create_instance on an abstract type: the engine's Activator throws System.MemberAccessException. Left pending on
+-- the thread, the script's next call found it and raised "Invoke threw an exception" as its own.
+S:test("sdk.create_instance of an abstract type returns nil and leaves no exception for the next call", function()
+    local max = H.truthy(sdk.find_type_definition("System.Math"):get_method("Max(System.Int32, System.Int32)"),
+        "System.Math.Max(System.Int32, System.Int32)")
+    local obj = sdk.create_instance("System.Array")
+    local ret = H.no_raise(function() return max:call(nil, 3, 7) end, "the next call, Max(3, 7)")
+    H.eq(ret, 7, "Max(3, 7)")
+    H.eq(obj, nil, "sdk.create_instance('System.Array')")
+end)
+
 -- arr[i] = <ValueType> must store the value. DMC5's (TDB 67) array types declare only Set/Get, so the "set_Item" the
 -- binding looks up first is the parent's System.Array.set_Item(Int32, Object). That one takes an object: the engine
 -- read the value's bytes as one and faulted ("Invoke threw an exception"), and the element stayed 0. The other games'
