@@ -39,12 +39,11 @@ Scenarios:
                    rftest_plugin.dll: REFramework must skip it and still load the plugins after it.
   DeniedFontLink     A symbolic link in reframework\fonts whose target the user may not read (a file in a folder of
                    the runner's with a deny entry for the current user): REFramework must still initialize.
-  DeniedScriptLink   The same link in reframework\autorun, named like a script: the other scripts must still load
-                   without a message box. Before PR #1920 REFramework shows its script error box for it ("cannot open
-                   ... Permission denied"), which stops an unattended run until someone presses OK.
+  DeniedScriptLink   The same link in reframework\autorun, named like a script: REFramework must report it with its
+                   script error box ("ScriptRunner Message", naming rftest_denied.lua), and once the box is closed the
+                   other scripts must load. The runner closes the box (tools\Watch-MessageBoxes.ps1) and records its text.
   DeniedPluginLink   The same link in reframework\plugins, named like a DLL that sorts before rftest_plugin.dll: the
-                   plugins after it must still load. A control: builds before PR #1920 pass too (the DLL fails to
-                   load and is listed as a load error).
+                   plugins after it must still load (the DLL fails to load and is listed as a load error).
                    The Denied* scenarios create a symbolic link: run them elevated or with Developer Mode on.
 
 .EXAMPLE
@@ -134,6 +133,10 @@ $DeniedLink = @{
     DeniedPluginLink = Join-Path $Plugins 'rftest_a_denied.dll'
 }[$Scenario]
 $DeniedDir = Join-Path $State 'denied'
+# -Scenario DeniedScriptLink: the "ScriptRunner Message" boxes seen during the run, one line each (Watch-MessageBoxes.ps1
+# writes them and closes each box; it stops when the stop file appears).
+$MessageBoxLog = Join-Path $State 'messageboxes.txt'
+$MessageBoxStop = Join-Path $State 'messageboxes.stop'
 $CSharpPluginFiles = 'REFramework.NET.dll', 'REFramework.NET.runtimeconfig.json', 'Ijwhost.dll'
 $CSharpDependencyFiles = 'AssemblyGenerator.dll', 'REFCoreDeps.dll', 'Microsoft.CodeAnalysis.CSharp.dll', 'Microsoft.CodeAnalysis.dll',
     'Hexa.NET.ImGui.dll', 'HexaGen.Runtime.dll'
@@ -325,6 +328,20 @@ function Uninstall-Suites {
     Write-Host "removed suites from $Rf"
 }
 
+# The box watcher runs on the user's desktop, where the game shows its boxes; only DeniedScriptLink expects one.
+function Start-MessageBoxWatch {
+    if ($Scenario -ne 'DeniedScriptLink') { return }
+    Remove-Item -LiteralPath $MessageBoxStop -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText($MessageBoxLog, '')
+    Invoke-ScriptInDesktopSession -Script (Join-Path $PSScriptRoot 'tools\Watch-MessageBoxes.ps1') -Arguments "-Log `"$MessageBoxLog`" -StopFile `"$MessageBoxStop`" -Seconds $($TimeoutSeconds + 120)"
+}
+
+function Stop-MessageBoxWatch {
+    if ($Scenario -ne 'DeniedScriptLink' -or -not (Test-Path -LiteralPath $State) -or (Test-Path -LiteralPath $MessageBoxStop)) { return }
+    Set-Content -LiteralPath $MessageBoxStop -Value ''
+    Start-Sleep 2 # the watcher polls every 0.5 s; it writes each box's line before closing it
+}
+
 function Get-GameProcesses { Get-GameProcess -GameDir $GameDir }
 
 function Start-Game {
@@ -446,6 +463,14 @@ function Get-Summary {
         $ok = $link -and $link.LinkType -eq 'SymbolicLink' -and $denied
         $rows += [pscustomobject]@{ Suite = 'denied'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "$(Split-Path -Leaf (Split-Path -LiteralPath $DeniedLink)) link present: $([bool]$link), target denied: $denied" }
         if (-not $ok) { $failed += "denied: the link with an unreadable target ($Scenario) was not there during the run" }
+        if ($Scenario -eq 'DeniedScriptLink') {
+            # REFramework reports a script it cannot open with its script error box; every box of the run must be that one.
+            $boxes = @(if (Test-Path -LiteralPath $MessageBoxLog) { Get-Content -LiteralPath $MessageBoxLog | Where-Object { $_ } })
+            $named = @($boxes | Where-Object { $_ -like '*rftest_denied.lua*' })
+            $ok = $boxes.Count -ge 1 -and $named.Count -eq $boxes.Count
+            $rows += [pscustomobject]@{ Suite = 'denied'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "script error boxes: $($boxes.Count), naming rftest_denied.lua: $($named.Count)" }
+            if (-not $ok) { $failed += "denied: want REFramework's script error box naming rftest_denied.lua (and no other box); saw $($boxes.Count): $($boxes -join ' || ')" }
+        }
     }
     $crash = Get-CrashNote
     if ($crash) { $failed += $crash }
@@ -493,18 +518,21 @@ switch ($Action) {
     'Install' { Test-InstallInputs; Install-Suites }
     'Uninstall' { Uninstall-Suites }
     'Collect' { $s = Get-Summary; Save-Results $s; exit [int]($s.Failed.Count -gt 0) }
-    'Wait' { [void](Wait-Results); $s = Get-Summary; Save-Results $s; exit [int]($s.Failed.Count -gt 0) }
+    'Wait' { Start-MessageBoxWatch; [void](Wait-Results); Stop-MessageBoxWatch; $s = Get-Summary; Save-Results $s; exit [int]($s.Failed.Count -gt 0) }
     'Run' {
         if (Get-GameProcesses) { throw 'the game is already running; close it first' }
         Test-InstallInputs
         try {
             Install-Suites
+            Start-MessageBoxWatch
             Start-Game
             [void](Wait-Results)
+            Stop-MessageBoxWatch
             Stop-Game
             $s = Get-Summary
             Save-Results $s
         } finally {
+            Stop-MessageBoxWatch
             Stop-Game
             Uninstall-Suites
         }
