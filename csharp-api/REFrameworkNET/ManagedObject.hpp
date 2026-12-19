@@ -273,7 +273,7 @@ public:
     }
 
     void ReleaseIfGlobalized() {
-        if (m_object == nullptr || !IsGlobalized()) {
+        if (m_object == nullptr || m_weak || !m_initialized) {
             return;
         }
 
