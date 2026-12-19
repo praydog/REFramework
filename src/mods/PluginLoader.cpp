@@ -715,10 +715,15 @@ void PluginLoader::early_init() try {
     spdlog::info("[PluginLoader] Loading plugins...");
     
     // Load all dlls in the plugins directory.
-    for (auto&& entry : fs::directory_iterator{plugin_path}) {
+    // Non-throwing overloads: an entry that can't be read (e.g. a link whose target is denied) would otherwise throw
+    // out of the loop and stop every plugin after it from loading.
+    std::error_code ec{};
+    for (auto it = fs::directory_iterator(plugin_path, ec); !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
         auto&& path = entry.path();
+        std::error_code entry_ec{};
 
-        if (path.has_extension() && path.extension() == ".dll") {
+        if (entry.is_regular_file(entry_ec) && path.has_extension() && path.extension() == ".dll") {
             // Plugins are logged and kept by their ANSI code page names; path::string() throws for a name that has no
             // mapping there, which ended plugin loading here (#1916). Skip such a plugin and load the others.
             try {
@@ -739,7 +744,13 @@ void PluginLoader::early_init() try {
 
             spdlog::info("[PluginLoader] Loaded {}", path.string());
             m_plugins.emplace(path.stem().string(), module);
+        } else if (entry_ec) {
+            spdlog::error("[PluginLoader] Skipping {}: {}", utility::narrow(path.wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[PluginLoader] Could not scan plugins directory {}: {}", utility::narrow(plugin_path.wstring()), ec.message());
     }
 } catch(const std::exception& e) {
     spdlog::error("[PluginLoader] Exception during early init {}", e.what());

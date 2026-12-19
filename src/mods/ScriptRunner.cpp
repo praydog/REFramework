@@ -569,16 +569,24 @@ void ScriptState::on_draw_ui() {
 
 void ScriptState::on_update_transform(RETransform* transform) {
     try {
-        if (m_on_update_transform_fns.empty()) {
+        if (!m_has_update_transform_fns.load(std::memory_order_relaxed)) {
             return;
         }
-        if (m_on_update_transform_fns.find(transform) != m_on_update_transform_fns.end()) {
-            std::scoped_lock _{m_execution_mutex};
-            // Transform updates run on the engine's worker threads, outside its update scopes; as in
-            // on_pre_application_entry, the callback runs inside an engine frame (#1910).
-            sdk::VMContext::ScopedManagedFrame managed_frame{};
-            handle_protected_result(m_on_update_transform_fns[transform](transform));
+
+        std::scoped_lock _{m_execution_mutex};
+
+        // add_update_transform() writes the map under m_execution_mutex (its callers hold the state lock), so the
+        // lookup has to be under the same lock: hooks/delegates can call hook_update() while worker threads run this.
+        auto it = m_on_update_transform_fns.find(transform);
+
+        if (it == m_on_update_transform_fns.end()) {
+            return;
         }
+
+        // Transform updates run on the engine's worker threads, outside its update scopes; as in
+        // on_pre_application_entry, the callback runs inside an engine frame (#1910).
+        sdk::VMContext::ScopedManagedFrame managed_frame{};
+        handle_protected_result(it->second(transform));
     } catch (const std::exception& e) {
         ScriptRunner::get()->spew_error(e.what());
     } catch (...) {
@@ -824,6 +832,7 @@ void ScriptState::add_vtable(::REManagedObject* obj, sdk::REMethodDefinition* fn
 void ScriptState::add_update_transform(RETransform* transform, sol::protected_function fn) {
     ScriptRunner::get()->on_add_update_transform();
     m_on_update_transform_fns[transform] = fn;
+    m_has_update_transform_fns = true;
 }
 
 void ScriptState::install_hooks() {
@@ -1390,7 +1399,7 @@ void ScriptRunner::on_draw_ui() {
 }
 
 void ScriptRunner::on_update_transform(RETransform* transform) {
-    if (!m_has_any_transform_updates) {
+    if (!m_has_any_transform_updates.load(std::memory_order_relaxed)) {
         return;
     }
 
@@ -1560,10 +1569,15 @@ void ScriptRunner::reset_scripts() {
 
     m_main_state->lua().registry()["package_path"] = package_path;
 
-    for (auto&& entry : std::filesystem::directory_iterator{autorun_path}) {
+    // Non-throwing overloads: an entry that can't be read (e.g. a link whose target is denied) would otherwise throw
+    // out of script loading; skip it and load the other scripts.
+    std::error_code ec{};
+    for (auto it = std::filesystem::directory_iterator(autorun_path, ec); !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
         auto&& path = entry.path();
+        std::error_code entry_ec{};
 
-        if (path.has_extension() && path.extension() == ".lua") {
+        if (entry.is_regular_file(entry_ec) && path.has_extension() && path.extension() == ".lua") {
             // Scripts are run and listed by their ANSI code page names; path::string() throws for a name that has no
             // mapping there, which crashed the game here (#1916). Such a script can't be loaded: skip it.
             try {
@@ -1583,7 +1597,13 @@ void ScriptRunner::reset_scripts() {
             }
 
             m_known_scripts.emplace_back(path.filename().string());
+        } else if (entry_ec) {
+            spdlog::error("[ScriptRunner] Skipping {}: {}", utility::narrow(path.wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[ScriptRunner] Could not scan autorun directory {}: {}", utility::narrow(autorun_path.wstring()), ec.message());
     }
 
     std::sort(m_known_scripts.begin(), m_known_scripts.end());

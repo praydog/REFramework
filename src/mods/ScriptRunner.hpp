@@ -297,6 +297,7 @@ private:
     std::unordered_multimap<size_t, sol::protected_function> m_application_entry_fns{};
 
     std::unordered_map<RETransform*, sol::protected_function> m_on_update_transform_fns{};
+    std::atomic<bool> m_has_update_transform_fns{false};
 
     SafeCallbackVector<sol::protected_function> m_pre_gui_draw_element_fns{};
     SafeCallbackVector<sol::protected_function> m_gui_draw_element_fns{};
@@ -462,7 +463,7 @@ private:
     std::chrono::system_clock::time_point m_scene_check_time{};
     bool m_checked_scene_once{false};
     bool m_scene_okay{false};
-    bool m_has_any_transform_updates{false};
+    std::atomic<bool> m_has_any_transform_updates{false};
     bool m_needs_first_reset{true};
     bool m_last_online_match_state{false};
     bool m_attempted_hook_battle_rule{false};

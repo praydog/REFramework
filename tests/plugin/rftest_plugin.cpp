@@ -1274,6 +1274,266 @@ void multistate_step() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: removing one method's vtable hook keeps the hooks on the object's other methods
+// ----------------------------------------------------------------------------------------------------------------
+// sdk.hook_vtable hooks one method of one object: REFramework gives the object a copy of its vtable and points that
+// method's slot at the hook. Two Lua states the plugin creates hook two different virtual methods of the same
+// System.Object instance: state A GetHashCode, state B ToString. Deleting state B removes B's hook; A's hook must keep
+// firing, and once A is deleted too the object must have its own vtable back.
+// The plugin calls the methods as managed code calls a virtual method: through the slot of the vtable the object's
+// type info points at (info - 0x10, what REVTableHook replaces). It only does so after checking that, before any hook,
+// each slot held that method's own function, so a call runs the method or the hook in front of it, nothing else.
+// Steps, on the game thread (UpdateBehavior, inside an engine frame):
+//   0. create the object and states A and B; each hooks its method
+//   1. both slots point elsewhere (hooks installed); one call each reaches its state's hook once (control); delete B
+//   2. wait until B's slot holds ToString's own function again; GetHashCode's slot must still be hooked, and one call
+//      must reach A's hook once (without the fix B's removal dropped the whole copy); delete A
+//   3. wait until the object's info pointer is its original one again
+const char* const VT_KEEP = "removing a vtable hook from one method keeps the other methods' hooks on that object";
+constexpr int VT_INSTALL_FRAMES = 120; // budget for ScriptRunner to install both states' hooks
+constexpr int VT_DELETE_FRAMES = 300;  // budget for a deletion to be processed
+
+const char* const VT_SETUP = R"lua(
+local addr, mname = ...
+local o = sdk.to_managed_object(addr)
+if o == nil then error("sdk.to_managed_object returned nil") end
+local t = sdk.find_type_definition("System.Object")
+local m = t ~= nil and t:get_method(mname) or nil
+if m == nil then error("System.Object." .. mname .. " not found") end
+rftest_vt = { calls = 0 }
+sdk.hook_vtable(o, m, function(args) rftest_vt.calls = rftest_vt.calls + 1 end, function(retval) return retval end)
+)lua";
+
+struct VtKeep {
+    int step{0};
+    int frame{0};
+    API::ManagedObject* obj{};
+    lua_State* a{};
+    lua_State* b{};
+    uintptr_t info{};             // the object's own type info pointer
+    void* own[2]{};               // GetHashCode's and ToString's own functions (their slots before any hook)
+    int index[2]{};               // their vtable indices
+    std::string log{};            // what each step saw, for the detail
+};
+
+VtKeep g_vt{};
+std::atomic<bool> g_vt_done{false};
+
+bool copy_guarded(uintptr_t addr, void* out, size_t size);
+
+// The slot the object's current vtable holds at index, or nullptr when it can't be read.
+void* vt_slot(API::ManagedObject* obj, int index) {
+    uintptr_t info{}, vt{};
+    void* fn{};
+    if (!copy_guarded((uintptr_t)obj, &info, sizeof(info)) || info == 0 || !copy_guarded(info - 0x10, &vt, sizeof(vt)) || vt == 0 ||
+        !copy_guarded(vt + (uintptr_t)index * sizeof(void*), &fn, sizeof(fn))) {
+        return nullptr;
+    }
+    return fn;
+}
+
+// Calls fn(context, obj) the way managed code calls a virtual method without arguments. False if it faulted.
+bool vt_call(void* fn, void* ctx, void* obj) {
+    __try {
+        ((uintptr_t(*)(void*, void*))fn)(ctx, obj);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// rftest_vt.calls in L, or -1 when it can't be read.
+int vt_calls(lua_State* L) {
+    g_param->functions->lock_lua();
+    int calls = -1;
+    if (lua_getglobal(L, "rftest_vt") == LUA_TTABLE) {
+        lua_getfield(L, -1, "calls");
+        int is_num = 0;
+        const auto n = lua_tointegerx(L, -1, &is_num);
+        calls = is_num ? (int)n : -1;
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    g_param->functions->unlock_lua();
+    return calls;
+}
+
+void vt_finish(bool ok, const std::string& detail) {
+    auto& v = g_vt;
+    for (auto L : {v.a, v.b}) {
+        if (L != nullptr) {
+            g_param->functions->delete_script_state(L);
+        }
+    }
+    v.a = v.b = nullptr;
+    // The object stays referenced: a state that was just deleted may still have its hook on it until ScriptRunner
+    // processes the deletion.
+    g_regression.record(VT_KEEP, ok, detail + (v.log.empty() ? "" : " [" + v.log + "]"));
+    v.step = 5;
+    g_vt_done = true;
+}
+
+// Calls the method at slot i (0 GetHashCode, 1 ToString) through the object's vtable and returns how many calls the
+// state's hook counted for it, or -1 (with the reason in why).
+int vt_call_and_count(int i, lua_State* L, std::string& why) {
+    auto& v = g_vt;
+    const auto fn = vt_slot(v.obj, v.index[i]);
+    const auto before = vt_calls(L);
+    if (fn == nullptr || before < 0) {
+        why = fmt("slot %d unreadable (%p) or no counter (%d)", v.index[i], fn, before);
+        return -1;
+    }
+    if (!vt_call(fn, g_param->sdk->functions->get_vm_context(), v.obj)) {
+        why = fmt("the call through slot %d (%p) faulted", v.index[i], fn);
+        return -1;
+    }
+    return vt_calls(L) - before;
+}
+
+// Called once per frame from on_pre_update until g_vt_done.
+void vt_keep_step() {
+    auto& v = g_vt;
+    const auto fns = g_param->functions;
+    ++v.frame;
+
+    switch (v.step) {
+    case 0: {
+        if (g_lua_created == 0) {
+            if (v.frame > MS_START_FRAMES) {
+                vt_finish(false, fmt("no main Lua state after %d frames", MS_START_FRAMES));
+            }
+            return;
+        }
+
+        const auto object_t = API::get()->tdb()->find_type("System.Object");
+        const char* const names[2]{"GetHashCode", "ToString"};
+        std::string why{};
+        v.obj = object_t != nullptr ? object_t->create_instance() : nullptr;
+        if (v.obj == nullptr) {
+            vt_finish(false, "System.Object create_instance returned null");
+            return;
+        }
+        v.obj->add_ref();
+        copy_guarded((uintptr_t)v.obj, &v.info, sizeof(v.info));
+
+        for (int i = 0; i < 2 && why.empty(); ++i) {
+            const auto m = object_t->find_method(names[i]);
+            v.index[i] = m != nullptr ? m->get_virtual_index() : -1;
+            v.own[i] = m != nullptr ? m->get_function_raw() : nullptr;
+            const auto slot = v.index[i] >= 0 ? vt_slot(v.obj, v.index[i]) : nullptr;
+            if (m == nullptr || v.index[i] < 0 || v.own[i] == nullptr || slot != v.own[i]) {
+                why = fmt("System.Object.%s: method %p, vtable index %d, function %p, slot %p (must be the function)", names[i], m,
+                    v.index[i], v.own[i], slot);
+            }
+        }
+        if (!why.empty()) {
+            vt_finish(false, why);
+            return;
+        }
+
+        v.a = fns->create_script_state();
+        v.b = fns->create_script_state();
+        if (v.a == nullptr || v.b == nullptr) {
+            vt_finish(false, "create_script_state returned null");
+            return;
+        }
+
+        fns->lock_lua();
+        for (int i = 0; i < 2 && why.empty(); ++i) {
+            const auto L = i == 0 ? v.a : v.b;
+            if (luaL_loadstring(L, VT_SETUP) != LUA_OK) {
+                why = pop_lua_error(L);
+                break;
+            }
+            lua_pushinteger(L, (lua_Integer)(uintptr_t)v.obj);
+            lua_pushstring(L, names[i]);
+            if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+                why = fmt("state %c: %s", i == 0 ? 'A' : 'B', pop_lua_error(L).c_str());
+            }
+        }
+        fns->unlock_lua();
+
+        if (!why.empty()) {
+            vt_finish(false, "setup: " + why);
+            return;
+        }
+        v.step = 1;
+        v.frame = 0;
+        break;
+    }
+
+    case 1: {
+        if (vt_slot(v.obj, v.index[0]) == v.own[0] || vt_slot(v.obj, v.index[1]) == v.own[1]) {
+            if (v.frame > VT_INSTALL_FRAMES) {
+                vt_finish(false, fmt("hooks not installed after %d frames: GetHashCode slot %p, ToString slot %p", VT_INSTALL_FRAMES,
+                    vt_slot(v.obj, v.index[0]), vt_slot(v.obj, v.index[1])));
+            }
+            return;
+        }
+
+        std::string why{};
+        const auto a = vt_call_and_count(0, v.a, why);
+        const auto b = why.empty() ? vt_call_and_count(1, v.b, why) : -1;
+        if (!why.empty() || a != 1 || b != 1) {
+            vt_finish(false, fmt("control: one call each before any deletion reached A's hook %d times, B's %d times (want 1, 1) %s", a,
+                b, why.c_str()));
+            return;
+        }
+        v.log += fmt("installed after %d frames, A 1 call, B 1 call", v.frame);
+        fns->delete_script_state(v.b);
+        v.b = nullptr;
+        v.step = 2;
+        v.frame = 0;
+        break;
+    }
+
+    case 2: {
+        if (vt_slot(v.obj, v.index[1]) != v.own[1]) {
+            if (v.frame > VT_DELETE_FRAMES) {
+                vt_finish(false, fmt("ToString's slot still %p (own %p) %d frames after deleting state B", vt_slot(v.obj, v.index[1]),
+                    v.own[1], VT_DELETE_FRAMES));
+            }
+            return;
+        }
+
+        v.log += fmt("; B's hook gone after %d frames", v.frame);
+        const auto slot = vt_slot(v.obj, v.index[0]);
+        std::string why{};
+        const auto a = vt_call_and_count(0, v.a, why);
+        uintptr_t info{};
+        copy_guarded((uintptr_t)v.obj, &info, sizeof(info));
+        if (slot == v.own[0] || a != 1) {
+            vt_finish(false, fmt("after deleting state B (which hooked ToString), GetHashCode's slot is %p (%s) and a call reached A's "
+                "hook %d times (want 1); object info %p (own %p) %s", slot, slot == v.own[0] ? "its own function: A's hook is gone" : "hooked",
+                a, (void*)info, (void*)v.info, why.c_str()));
+            return;
+        }
+        fns->delete_script_state(v.a);
+        v.a = nullptr;
+        v.step = 3;
+        v.frame = 0;
+        break;
+    }
+
+    case 3: {
+        uintptr_t info{};
+        copy_guarded((uintptr_t)v.obj, &info, sizeof(info));
+        if (info != v.info) {
+            if (v.frame > VT_DELETE_FRAMES) {
+                vt_finish(false, fmt("object info still %p (own %p) %d frames after deleting state A, the last hook on it", (void*)info,
+                    (void*)v.info, VT_DELETE_FRAMES));
+            }
+            return;
+        }
+        const auto ok = vt_slot(v.obj, v.index[0]) == v.own[0];
+        vt_finish(ok, fmt("A's hook still fired after B's was removed; object info back %d frames after deleting A; GetHashCode slot %s",
+            v.frame, ok ? "its own function" : "NOT its own function"));
+        break;
+    }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // plugin_regression: a plugin's Lua state calling on the plugin's own thread while the main state calls
 // ----------------------------------------------------------------------------------------------------------------
 // A hook callback of a Lua state the plugin creates runs on whatever thread calls the hooked method, under that
@@ -3310,6 +3570,11 @@ void on_pre_update() {
         multistate_step();
     }
 
+    // g_vt_done is set only once the test has recorded its result: on_present writes the file as soon as it sees it.
+    if (!g_vt_done && g_stage.load() == Stage::WaitLua) {
+        vt_keep_step();
+    }
+
     // g_ts_done is set only once the test has recorded its result: on_present writes the file as soon as it sees it.
     if (!g_ts_done && g_stage.load() == Stage::TwoStates) {
         two_states_step();
@@ -3395,7 +3660,7 @@ void on_present() {
         // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames, for the game's
         // first GUI element (MH Wilds draws none for 480 to 540 frames after the scripts load), at most 1800 frames, and
         // for the managed frame thread, at most MANAGED_FRAME_BOUND frames after that.
-        if (g_hooks_tested && g_ms_done && (lua_suites_done() || g_stage_frame > 3000) &&
+        if (g_hooks_tested && g_ms_done && g_vt_done && (lua_suites_done() || g_stage_frame > 3000) &&
             (g_gui_draw_frame.samples > 0 || g_stage_frame > 1800) && (g_mf_done || g_stage_frame > 3000 + MANAGED_FRAME_BOUND)) {
             if (g_mf_done) {
                 for (const auto& [suite, r] : g_mf_results) suite->set(r.name, r.status.c_str(), r.detail);
