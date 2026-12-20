@@ -883,10 +883,11 @@ void HookManager::remove(sdk::REMethodDefinition* fn, HookId id) {
                 if (no_callbacks_left) {
                     // Restore this method's original vtable slot and drop only this method's HookedFn. Other methods
                     // hooked on the same object keep theirs; the whole HookedVTable goes only when none are left.
+                    // The slot is left alone if another definition's hook has taken it since.
                     const auto vtable_index = fn->get_virtual_index();
 
                     if (vtable_index >= 0) {
-                        hook->vtable_hook->restore_method(static_cast<uint32_t>(vtable_index));
+                        hook->vtable_hook->restore_method(static_cast<uint32_t>(vtable_index), (void*)hook_fn->facilitator_fn);
                     }
 
                     hook->hooked_fns.erase(search);

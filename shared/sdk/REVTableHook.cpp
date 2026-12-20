@@ -155,7 +155,7 @@ bool REVTableHook::hook_method(uint32_t index, void* destination) {
     return true;
 }
 
-bool REVTableHook::restore_method(uint32_t index) {
+bool REVTableHook::restore_method(uint32_t index, void* expected_current) {
     if (!m_hooked) {
         spdlog::error("[REVTableHook] Hook not initialized, cannot restore method.");
         return false;
@@ -168,6 +168,11 @@ bool REVTableHook::restore_method(uint32_t index) {
 
     if (m_original_vtable[index] == nullptr) {
         spdlog::error("[REVTableHook] Cannot restore method {}: original function is null.", index);
+        return false;
+    }
+
+    if (m_new_vtable[index] != expected_current) {
+        spdlog::info("[REVTableHook] Not restoring method {}: it holds {:x}, not {:x}", index, (uintptr_t)m_new_vtable[index], (uintptr_t)expected_current);
         return false;
     }
 
