@@ -511,6 +511,9 @@ System::Object^ Method::InvokeBoxed(System::Type^ targetReturnType, System::Obje
 
     auto result = m_method->invoke((::reframework::API::ManagedObject*)obj_ptr, std::span<void*>(args2.data(), argcount));
 
+    // Keep args (and any ValueType POH buffers referenced via args2[]) rooted across the native call.
+    System::GC::KeepAlive(args);
+
     // If we passed a native copy of a ValueType, copy any mutations back to it
     if ((!fake_boxed_storage.empty() || real_box != nullptr) && obj != nullptr) {
         auto iobj = static_cast<REFrameworkNET::IObject^>(obj);
