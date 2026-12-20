@@ -35,6 +35,7 @@ namespace REFrameworkNET::Attributes {
             }
 
             m_declaringType = declaringType;
+            m_callbackType = type;
         }
 
         property bool Valid {

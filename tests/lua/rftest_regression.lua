@@ -1579,12 +1579,17 @@ end
 -- frame themselves, setting its position before the scene update (re.on_pre_application_entry("UpdateBehavior")).
 -- Positions are read from via.Transform.get_WorldMatrix, which only the engine's transform update (and FreeCam)
 -- writes; get_Position of a root transform reads back what set_Position wrote.
+-- FreeCam re-reads the primary camera every frame and moves that one. A game can switch its primary camera while the
+-- test runs (MH Rise does, one frame before its network start-up loads webio.dll), and the camera the test measures
+-- then stops moving, and about 56 frames later the engine stops updating it at all (also seen in the follow test). So
+-- the movement test checks every frame, up to FreeCam off, that its camera is still the primary camera; after a switch
+-- it turns FreeCam off and runs the whole sequence again on the new primary camera, up to MAX_SWITCHES times.
 -- MH Wilds beta: the camera stopped moving after FreeCam's first frames, also after FreeCam was turned off.
 -------------------------------------------------------------------------------------------------------------------
 do
     local VK_F13, VK_F14 = 0x7C, 0x7D
-    local CAMERA_BOUND, HOLD_FRAMES, MOVE_FRAMES, FOLLOW_FRAMES = 400, 20, 60, 30
-    local cam -- { tr = the primary camera's transform, hits = its hook_update callbacks }
+    local CAMERA_BOUND, HOLD_FRAMES, MOVE_FRAMES, FOLLOW_FRAMES, MAX_SWITCHES = 400, 20, 60, 30, 2
+    local cam -- { tr = the primary camera's transform, addr = its address, hits = its hook_update callbacks }
     local drive -- nil: leave the camera alone; true: set its position to the one it has; a Vector3f: set that one
     local moved -- nil while the movement test runs; then true, or the reason it stopped early
 
@@ -1612,14 +1617,21 @@ do
     local function dist(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 + (a.z - b.z) ^ 2) end
     local function fmt3(v) return string.format("(%.4f, %.4f, %.4f)", v.x, v.y, v.z) end
 
-    local function find_camera()
+    local function primary_transform()
         local c = sdk.get_primary_camera()
         local go = c and c:call("get_GameObject")
-        local tr = go and go:call("get_Transform")
+        return go and go:call("get_Transform")
+    end
+
+    -- Each camera counts its own hook_update callbacks: the hook of a camera the test measured before a switch stays
+    -- installed and must not count for the new one.
+    local function find_camera()
+        local tr = primary_transform()
         if tr == nil then return false end
         tr:add_ref()
-        cam = { tr = tr, hits = 0 }
-        tr:hook_update(function() cam.hits = cam.hits + 1 end)
+        local c = { tr = tr, addr = tr:get_address(), hits = 0 }
+        tr:hook_update(function() c.hits = c.hits + 1 end)
+        cam = c
         return true
     end
 
@@ -1630,7 +1642,8 @@ do
 
     -- Steps by frame from `start`: FreeCam on (F13), HOLD_FRAMES without a key (FreeCam holds the camera still), then
     -- MOVE_FRAMES with F14 held (the camera moves up, along its own up axis, every frame), then F14 up and FreeCam off.
-    local s = {}
+    -- `switches` lists the steps at which the primary camera changed in earlier runs of the sequence.
+    local s, switches = { since = 0 }, {}
     S:frame_test("FreeCam moves the camera's world position every frame while its move key is held", function(frame)
         if s.start == nil then
             if rftest_post_key == nil then
@@ -1638,7 +1651,7 @@ do
                 H.truthy(false, "rftest_post_key (registered by tests/plugin's rftest_plugin.dll)")
             end
             if cam == nil and not find_camera() then
-                if frame >= CAMERA_BOUND then
+                if frame - s.since >= CAMERA_BOUND then
                     moved = "no primary camera"
                     H.truthy(false, "a primary camera with a transform within " .. CAMERA_BOUND .. " frames")
                 end
@@ -1650,10 +1663,16 @@ do
         end
         local t = frame - s.start
         local last = 5 + HOLD_FRAMES + MOVE_FRAMES
-        if s.err == nil and t <= last then
+        -- After a switch only the toggle key's release (step 3) still runs, then FreeCam is turned off below.
+        if s.err == nil and t <= last and (s.switched == nil or t <= 3) then
             local ok, err = pcall(function()
+                if s.switched == nil then
+                    local tr = primary_transform()
+                    if tr == nil or tr:get_address() ~= cam.addr then s.switched = t end
+                end
                 if t == 0 then s.hits0 = cam.hits; post_key(VK_F13, true)
                 elseif t == 3 then post_key(VK_F13, false)
+                elseif s.switched ~= nil then -- FreeCam moves the new primary camera, not the one measured here
                 elseif t == 5 then s.held_from = world_position(); s.held_changes = 0; s.prev = s.held_from
                 elseif t > 5 and t <= 5 + HOLD_FRAMES then
                     local p = world_position()
@@ -1680,6 +1699,24 @@ do
         if frame < s.off + 3 then return false end
         pcall(post_key, VK_F13, false)
         if frame < s.off + 6 then return false end
+        -- The follow test takes the camera over from here: it must still be the primary camera.
+        if s.err == nil and s.switched == nil then
+            local ok, tr = pcall(primary_transform)
+            if not ok then s.err = tostring(tr)
+            elseif tr == nil or tr:get_address() ~= cam.addr then s.switched = frame - s.start end
+        end
+        if s.err == nil and s.switched ~= nil then
+            switches[#switches + 1] = string.format("step %d (move key held at steps %d-%d, FreeCam off at %d)",
+                s.switched, 6 + HOLD_FRAMES, last, frame - s.start)
+            if #switches > MAX_SWITCHES then
+                drive = nil
+                moved = "the primary camera kept changing"
+                H.truthy(false, string.format("a primary camera that stays the same for the whole sequence within %d "
+                    .. "tries (it changed at %s)", MAX_SWITCHES + 1, table.concat(switches, ", ")))
+            end
+            cam, s = nil, { since = frame }
+            return false
+        end
         drive = nil
         moved = s.err or true
         if s.err then error(s.err, 0) end
@@ -1690,6 +1727,10 @@ do
             .. "changed in %d of %d frames without a key, then in %d of %d frames with the move key held (last at frame "
             .. "%s), from %s to %s (%.4f along the camera's up axis)", cam.hits - s.hits0, s.held_changes, HOLD_FRAMES,
             s.moves, MOVE_FRAMES, tostring(s.last_move), fmt3(s.move_from), fmt3(p), along_up)
+        if #switches > 0 then
+            detail = detail .. string.format("; sequence restarted after the primary camera changed at %s",
+                table.concat(switches, ", "))
+        end
         H.eq(s.held_changes, 0, "frames the camera moved while FreeCam held it without a key (" .. detail .. ")")
         H.truthy(s.moves >= MOVE_FRAMES * 3 // 4, "the camera moved in most frames with the move key held (" .. detail .. ")")
         H.truthy(along_up > 0 and along_up >= 0.9 * dist(p, s.move_from), "the camera moved along its up axis (" .. detail .. ")")

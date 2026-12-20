@@ -88,9 +88,16 @@ internal:
         }
 
         static void ReturnToPool(ManagedObject^ obj) {
-            // Remove the weak reference from the cache
-            WeakT^ weak = nullptr;
-            s_impl->cache->TryRemove(obj->GetAddress(), weak);
+            // Only remove the cache entry if it is dead or still points to this exact wrapper,
+            // so finalization of an old wrapper cannot evict a newer wrapper for the same native address.
+            const auto addr = obj->GetAddress();
+            WeakT^ existing = nullptr;
+            if (s_impl->cache->TryGetValue(addr, existing)) {
+                ManagedObject^ target = nullptr;
+                if (!existing->TryGetTarget(target) || System::Object::ReferenceEquals(target, obj)) {
+                    s_impl->cache->TryRemove(System::Collections::Generic::KeyValuePair<uintptr_t, WeakT^>(addr, existing));
+                }
+            }
 
             System::GC::ReRegisterForFinalize(obj);
             obj->Deinitialize();
@@ -273,7 +280,8 @@ public:
     }
 
     void ReleaseIfGlobalized() {
-        if (m_object == nullptr || !IsGlobalized()) {
+        // A weak wrapper can outlive its native object; do not read m_object (e.g. get_ref_count).
+        if (m_object == nullptr || m_weak || !m_initialized) {
             return;
         }
 

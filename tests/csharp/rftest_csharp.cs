@@ -27,6 +27,34 @@ public class RfTestCsharp {
     static bool s_finished;
 
     const string CallbackTest = "Callback(UpdateBehavior, Pre) fires";
+    const string CallbackPostTest = "Callback(UpdateBehavior, Post) fires in Post, not Pre";
+    static bool s_postMarkersInstalled;
+    static bool s_postMarkersActive;
+    static bool s_afterUpdateBehaviorPre;
+    static int s_postTotal;
+    static int s_postAfterPre;
+    static bool s_postFinished;
+
+    // Control (passes on master on purpose): the attribute form that already worked. A [Callback(UpdateBehavior, Pre)]
+    // method runs in Pre, i.e. outside the window between UpdateBehavior.Pre and UpdateBehavior.Post. It has markers of
+    // its own, so it keeps measuring after the Post test above has removed its markers.
+    const string CallbackPreWindowTest = "Callback(UpdateBehavior, Pre) fires in Pre, not Post";
+    static bool s_preWindowMarkersInstalled;
+    static bool s_preWindowMarkersActive;
+    static bool s_preWindowAfterPre;
+    static int s_preWindowTotal;
+    static int s_preWindowOutside;
+    static bool s_preWindowFinished;
+
+    // The same check as the UpdateBehavior Post test for a second callback type, LockScene (an entry FreeCam and
+    // Graphics use in every game): CallbackAttribute is generic over the type, so the Post form must hold for any.
+    const string CallbackLockScenePostTest = "Callback(LockScene, Post) fires in Post, not Pre";
+    static bool s_lockSceneMarkersInstalled;
+    static bool s_lockSceneMarkersActive;
+    static bool s_afterLockScenePre;
+    static int s_lockSceneTotal;
+    static int s_lockSceneAfterPre;
+    static bool s_lockSceneFinished;
 
     static string ResultsPath() {
         var game = Path.GetDirectoryName(Environment.ProcessPath);
@@ -122,13 +150,20 @@ public class RfTestCsharp {
     // Main writes the results with the callback test pending; the callback writes them again once it has run 30
     // times. A results file never misses tests: the callback writes only after Main has finished.
     static bool s_mainDone;
+    static bool s_frameDone;
 
     [PluginEntryPoint]
     public static void Main() {
         lock (s_lock) {
             if (!s_finished) Record(CallbackTest, "FAIL", "pending: no UpdateBehavior callback yet");
+            if (!s_postFinished) Record(CallbackPostTest, "FAIL", "pending: no UpdateBehavior Post callback yet");
+            if (!s_preWindowFinished) Record(CallbackPreWindowTest, "FAIL", "pending: the Pre window check did not finish");
+            if (!s_lockSceneFinished) Record(CallbackLockScenePostTest, "FAIL", "pending: no LockScene Post callback yet");
             Record(FrameThreadTest, "FAIL", "pending: the C# thread did not finish");
             Record(FrameLocalsTest, "FAIL", "pending: the C# thread did not finish");
+            Record(StrongFinalizeTest, "FAIL", "pending: waiting for the other tests");
+            Record(ReleasedFinalizeTest, "FAIL", "pending: waiting for the other tests");
+            Record(GoneFinalizeTest, "FAIL", "pending: waiting for the other tests");
         }
         try {
             RunTests();
@@ -140,16 +175,285 @@ public class RfTestCsharp {
         Write();
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void ForceFinalization() {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Finalizing a wrapper. A ManagedObject that holds no engine reference (the wrapper of a local, or one whose
+    // reference was released) has nothing to release when .NET finalizes it, and its object may be gone by then: the
+    // engine frees a local when it collects locals and an object at its last release. If that memory went back to
+    // Windows, a read of the object on the finalizer thread kills the game (the SF6 crash this was found by). Whether and
+    // when the engine returns memory depends on the game (RE4 keeps even 16 MiB arrays in its own heap; SF6 maps the range
+    // again within a frame), so the crash test doesn't wait for the engine: it makes the wrapper of a local whose memory
+    // is its own. It copies a new local's header (type pointer and negative count) into a page it commits itself, gets the
+    // wrapper REFramework.NET makes for that address (a local's: weak, holds nothing), then decommits the page, keeping
+    // the range reserved so nothing else can map it. A read of the object now faults every time, in every game. It records
+    // a FAIL first, so a build that reads leaves that FAIL. The two controls (they pass on the build before the fix too)
+    // check that a wrapper which holds a reference still gives it back exactly once. The steps run one after another from
+    // the UpdateBehavior callback, after every other test.
+    // ---------------------------------------------------------------------------------------------------------------
+    const string StrongFinalizeTest = "finalizing a wrapper that holds a reference releases it exactly once";
+    const string ReleasedFinalizeTest = "finalizing a wrapper whose reference was released does not release again";
+    const string GoneFinalizeTest = "finalizing the wrapper of a local whose memory is gone does not read it";
+
+    enum FinalizeStep { Controls, Gone, Done }
+    static FinalizeStep s_finalizeStep; // only the UpdateBehavior callback reads and writes it
+    static readonly List<object> s_finalizeKeep = new();
+    static ManagedObject s_goneObj;
+
+    static void StepFinalizeTests() {
+        switch (s_finalizeStep) {
+            case FinalizeStep.Controls:
+                Test(StrongFinalizeTest, StrongFinalize);
+                Test(ReleasedFinalizeTest, ReleasedFinalize);
+                Write();
+                s_finalizeStep = FinalizeStep.Gone;
+                break;
+            case FinalizeStep.Gone:
+                GoneFinalize();
+                s_finalizeStep = FinalizeStep.Done;
+                break;
+        }
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+    [DllImport("kernel32.dll")]
+    static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+    const uint MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_DECOMMIT = 0x4000, MEM_RELEASE = 0x8000, PAGE_READWRITE = 0x04;
+    const int PageBytes = 0x1000;
+    const int HeaderBytes = 0x10; // type pointer at +0, reference count at +8: all a local's wrapper reads
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static WeakReference<ManagedObject> Drop(ref ManagedObject o) {
+        var wr = new WeakReference<ManagedObject>(o);
+        o = null;
+        return wr;
+    }
+
+    // A second wrapper of a global object: ManagedObject.FromAddress makes a cached one, which takes its own reference.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static WeakReference<ManagedObject> SecondWrapper(ManagedObject first, bool release, out int held, out int released) {
+        var b = ManagedObject.FromAddress(first.GetAddress());
+        Check(b != null && !ReferenceEquals(b, first), "FromAddress made a second wrapper");
+        held = first.GetReferenceCount();
+        if (release) b.ReleaseIfGlobalized();
+        released = first.GetReferenceCount();
+        return new WeakReference<ManagedObject>(b);
+    }
+
+    static ManagedObject GlobalArray(out int local) {
+        var a = Type("System.Object").CreateManagedArray(4);
+        Check(a != null, "CreateManagedArray(System.Object, 4) returned null");
+        local = a.GetReferenceCount();
+        a.Globalize();
+        s_finalizeKeep.Add(a); // stays referenced for good: its own finalizer never runs
+        return a;
+    }
+
+    // Control: the finalizer of a wrapper that holds a reference gives it back, once.
+    static string StrongFinalize() {
+        var a = GlobalArray(out var local);
+        var start = a.GetReferenceCount();
+        var wr = SecondWrapper(a, false, out var held, out var unchanged);
+        ForceFinalization();
+        var after = a.GetReferenceCount();
+        var detail = $"count {local} when made, {start} once Globalized, {held} with a second wrapper, {after} after that wrapper was finalized";
+        Check(local < 0, "the new array is a local (" + detail + ")");
+        Eq(start, 1, "count once Globalized (" + detail + ")");
+        Eq(held, 2, "count with the second wrapper (" + detail + ")");
+        Check(!wr.TryGetTarget(out ManagedObject unused), "the second wrapper was finalized (" + detail + ")");
+        Eq(after, 1, "count after the finalizer (2: it kept the reference; 0: it released one it did not hold; " + detail + ")");
+        return detail;
+    }
+
+    // Control: ReleaseIfGlobalized gave the reference back; the finalizer must not release a second time.
+    static string ReleasedFinalize() {
+        var a = GlobalArray(out var local);
+        var start = a.GetReferenceCount();
+        var wr = SecondWrapper(a, true, out var held, out var released);
+        ForceFinalization();
+        var after = a.GetReferenceCount();
+        var detail = $"count {local} when made, {start} once Globalized, {held} with a second wrapper, {released} after its " +
+            $"ReleaseIfGlobalized, {after} after that wrapper was finalized";
+        Eq(start, 1, "count once Globalized (" + detail + ")");
+        Eq(held, 2, "count with the second wrapper (" + detail + ")");
+        Eq(released, 1, "count after ReleaseIfGlobalized (" + detail + ")");
+        Check(!wr.TryGetTarget(out ManagedObject unused), "the second wrapper was finalized (" + detail + ")");
+        Eq(after, 1, "count after the finalizer (0: it released again; " + detail + ")");
+        return detail;
+    }
+
+    // The wrapper of a local whose memory is gone (see the section comment).
+    static void GoneFinalize() {
+        IntPtr page = IntPtr.Zero;
+        try {
+            var real = Type("System.Object").CreateManagedArray(1);
+            Check(real != null, "CreateManagedArray(System.Object, 1) returned null");
+            s_finalizeKeep.Add(real); // its own wrapper is never finalized
+            var realCount = real.GetReferenceCount();
+            page = VirtualAlloc(IntPtr.Zero, (UIntPtr)PageBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            Check(page != IntPtr.Zero, "VirtualAlloc of a page failed");
+            var header = new byte[HeaderBytes];
+            Marshal.Copy((IntPtr)(long)real.GetAddress(), header, 0, HeaderBytes);
+            Marshal.Copy(header, 0, page, HeaderBytes);
+            s_goneObj = ManagedObject.FromAddress((ulong)(long)page);
+            var made = $"new local count {realCount}; copy at 0x{(long)page:X}";
+            Check(realCount < 0, "the new array is a local (" + made + ")");
+            Check(s_goneObj != null, "FromAddress took the copy for a managed object (" + made + ")");
+            Check(!ReferenceEquals(s_goneObj, real) && s_goneObj.GetAddress() == (ulong)(long)page, "FromAddress made a wrapper for the copy (" + made + ")");
+            var count = s_goneObj.GetReferenceCount();
+            made += $", its wrapper's count {count}";
+            Check(count < 0, "the copy's wrapper sees a local (" + made + ")");
+            Check(VirtualFree(page, (UIntPtr)PageBytes, MEM_DECOMMIT), "decommitting the page failed (" + made + ")");
+            Record(GoneFinalizeTest, "FAIL", $"pending: {made}; page decommitted; finalizing its wrapper (crashed?)");
+            Write();
+            var wr = Drop(ref s_goneObj);
+            ForceFinalization();
+            Check(!wr.TryGetTarget(out ManagedObject unused), "the wrapper was not finalized (" + made + ")");
+            Record(GoneFinalizeTest, "PASS", made + "; page decommitted; its wrapper finalized");
+        } catch (Exception e) {
+            if (s_goneObj != null) s_finalizeKeep.Add(s_goneObj); // never finalized
+            s_goneObj = null;
+            Record(GoneFinalizeTest, "FAIL", e.Message);
+        }
+        if (page != IntPtr.Zero) VirtualFree(page, UIntPtr.Zero, MEM_RELEASE);
+        Write();
+    }
+
     [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
     public static void OnUpdateBehavior() {
-        if (Volatile.Read(ref s_finished) || Interlocked.Increment(ref s_updates) < 30) return;
+        if (!s_postMarkersInstalled) {
+            s_postMarkersInstalled = true;
+            UpdateBehavior.Pre += OnUpdateBehaviorPreMarker;
+            UpdateBehavior.Post += OnUpdateBehaviorPostMarker;
+        }
+        if (s_finalizeStep == FinalizeStep.Done) return;
+
+        if (!Volatile.Read(ref s_finished)) {
+            if (Interlocked.Increment(ref s_updates) < 30) return;
+            lock (s_lock) {
+                if (!s_finished) {
+                    s_finished = true;
+                    Record(CallbackTest, "PASS", $"{s_updates} calls");
+                    if (s_mainDone) Write();
+                }
+            }
+            return;
+        }
+
+        bool ready;
+        lock (s_lock) ready = s_finished && s_mainDone && s_frameDone;
+        if (ready) StepFinalizeTests();
+    }
+
+    static void OnUpdateBehaviorPreMarker() {
+        if (s_postMarkersActive) s_afterUpdateBehaviorPre = true;
+    }
+
+    static void OnUpdateBehaviorPostMarker() {
+        s_afterUpdateBehaviorPre = false;
+        s_postMarkersActive = true;
+    }
+
+    [Callback(typeof(UpdateBehavior), CallbackType.Post)]
+    public static void OnUpdateBehaviorPost() {
+        if (Volatile.Read(ref s_postFinished) || !s_postMarkersActive) return;
+
+        bool afterPre = s_afterUpdateBehaviorPre;
+        int total = Interlocked.Increment(ref s_postTotal);
+        if (afterPre) Interlocked.Increment(ref s_postAfterPre);
+        if (total < 30) return;
+
         lock (s_lock) {
-            if (s_finished) return;
-            s_finished = true;
-            Record(CallbackTest, "PASS", $"{s_updates} calls");
+            if (s_postFinished) return;
+            s_postFinished = true;
+            UpdateBehavior.Pre -= OnUpdateBehaviorPreMarker;
+            UpdateBehavior.Post -= OnUpdateBehaviorPostMarker;
+            int inPost = s_postAfterPre;
+            var detail = $"{inPost} of {total} [Callback(UpdateBehavior, Post)] calls ran after UpdateBehavior.Pre and before UpdateBehavior.Post";
+            Record(CallbackPostTest, inPost == total ? "PASS" : "FAIL", detail);
             if (!s_mainDone) return;
         }
         Write();
+    }
+
+    [Callback(typeof(UpdateBehavior), CallbackType.Pre)]
+    public static void OnUpdateBehaviorPreWindow() {
+        if (!s_preWindowMarkersInstalled) {
+            s_preWindowMarkersInstalled = true;
+            UpdateBehavior.Pre += OnPreWindowPreMarker;
+            UpdateBehavior.Post += OnPreWindowPostMarker;
+        }
+        if (Volatile.Read(ref s_preWindowFinished) || !s_preWindowMarkersActive) return;
+
+        bool afterPre = s_preWindowAfterPre;
+        int total = Interlocked.Increment(ref s_preWindowTotal);
+        if (!afterPre) Interlocked.Increment(ref s_preWindowOutside);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_preWindowFinished) return;
+            s_preWindowFinished = true;
+            UpdateBehavior.Pre -= OnPreWindowPreMarker;
+            UpdateBehavior.Post -= OnPreWindowPostMarker;
+            int outside = s_preWindowOutside;
+            var detail = $"{outside} of {total} [Callback(UpdateBehavior, Pre)] calls ran outside the window between UpdateBehavior.Pre and UpdateBehavior.Post";
+            Record(CallbackPreWindowTest, outside == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
+    }
+
+    static void OnPreWindowPreMarker() {
+        if (s_preWindowMarkersActive) s_preWindowAfterPre = true;
+    }
+
+    static void OnPreWindowPostMarker() {
+        s_preWindowAfterPre = false;
+        s_preWindowMarkersActive = true;
+    }
+
+    // The markers are added from the attribute method's first call, after the attribute installed it, so in each
+    // invocation list the attribute method comes before the marker.
+    [Callback(typeof(LockScene), CallbackType.Post)]
+    public static void OnLockScenePost() {
+        if (!s_lockSceneMarkersInstalled) {
+            s_lockSceneMarkersInstalled = true;
+            LockScene.Pre += OnLockScenePreMarker;
+            LockScene.Post += OnLockScenePostMarker;
+        }
+        if (Volatile.Read(ref s_lockSceneFinished) || !s_lockSceneMarkersActive) return;
+
+        bool afterPre = s_afterLockScenePre;
+        int total = Interlocked.Increment(ref s_lockSceneTotal);
+        if (afterPre) Interlocked.Increment(ref s_lockSceneAfterPre);
+        if (total < 30) return;
+
+        lock (s_lock) {
+            if (s_lockSceneFinished) return;
+            s_lockSceneFinished = true;
+            LockScene.Pre -= OnLockScenePreMarker;
+            LockScene.Post -= OnLockScenePostMarker;
+            int inPost = s_lockSceneAfterPre;
+            var detail = $"{inPost} of {total} [Callback(LockScene, Post)] calls ran after LockScene.Pre and before LockScene.Post";
+            Record(CallbackLockScenePostTest, inPost == total ? "PASS" : "FAIL", detail);
+            if (!s_mainDone) return;
+        }
+        Write();
+    }
+
+    static void OnLockScenePreMarker() {
+        if (s_lockSceneMarkersActive) s_afterLockScenePre = true;
+    }
+
+    static void OnLockScenePostMarker() {
+        s_afterLockScenePre = false;
+        s_lockSceneMarkersActive = true;
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -182,6 +486,7 @@ public class RfTestCsharp {
             Record(name, status, detail);
         }
         lock (s_lock) {
+            s_frameDone = true;
             if (!s_mainDone) return;
         }
         Write();
@@ -335,6 +640,131 @@ public class RfTestCsharp {
         return state;
     }
 
+    sealed class FinalizerBlocker {
+        readonly ManualResetEventSlim _entered;
+        readonly ManualResetEventSlim _release;
+        public FinalizerBlocker(ManualResetEventSlim entered, ManualResetEventSlim release) {
+            _entered = entered;
+            _release = release;
+        }
+        ~FinalizerBlocker() {
+            _entered.Set();
+            _release.Wait(5000);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void QueueFinalizerBlocker(ManualResetEventSlim entered, ManualResetEventSlim release) {
+        new FinalizerBlocker(entered, release);
+    }
+
+    // The wrapper CreateManagedArray returns is made while the array is a local, so it is not cached; Globalize() on it
+    // makes the array global and holds its reference for as long as the caller keeps that wrapper (keep).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong CreateGlobalizedObject(TypeDefinition objectT, out ManagedObject keep) {
+        var inner = objectT.CreateManagedArray(1);
+        Check(inner != null, "CreateManagedArray(System.Object, 1) returned null");
+        keep = inner.Globalize();
+        return inner.GetAddress();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WrapCachedAndDrop(ulong addr) {
+        var w = ManagedObject.ToManagedObject(addr);
+        Check(w != null, "ManagedObject.ToManagedObject returned null for live globalized object");
+    }
+
+    // ManagedObject::Cache<ManagedObject>'s dictionary (native address -> WeakReference to the cached wrapper), the cache
+    // ToManagedObject() looks wrappers up in. Read by reflection: the tests below check which addresses have an entry.
+    static System.Collections.IDictionary WrapperCache() {
+        var cacheT = typeof(ManagedObject).GetNestedType("Cache<REFrameworkNET::ManagedObject>", BindingFlags.Public | BindingFlags.NonPublic);
+        Check(cacheT != null, "ManagedObject has no nested type Cache<REFrameworkNET::ManagedObject>");
+        var impl = cacheT.GetField("s_impl", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+        Check(impl != null, "Cache<ManagedObject>.s_impl not found");
+        var dict = impl.GetType().GetField("cache", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(impl) as System.Collections.IDictionary;
+        Check(dict != null, "Cache<ManagedObject>.s_impl.cache not found");
+        return dict;
+    }
+
+    // The wrapper the cache entry for addr points to; null when there is no entry or its wrapper is dead.
+    static ManagedObject CachedTarget(System.Collections.IDictionary cache, ulong addr) {
+        return cache[addr] is WeakReference<ManagedObject> weak && weak.TryGetTarget(out var target) ? target : null;
+    }
+
+    static List<string> EntriesLeft(System.Collections.IDictionary cache, ulong[] addrs) {
+        var left = new List<string>();
+        foreach (var a in addrs) if (cache.Contains(a)) left.Add($"0x{a:X}");
+        return left;
+    }
+
+    static void CollectAndFinalize() {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+        GC.WaitForPendingFinalizers();
+    }
+
+    // n new System.Object[1] arrays, each made global by Globalize() on the wrapper CreateManagedArray returned. That
+    // wrapper was made while the array was a local, so it is not in the cache (checked); it holds the array's reference
+    // (keep, for the caller to keep alive) independently of the cached wrappers the tests make and drop.
+    // ToManagedObject() caches wrappers only for global objects.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong[] GlobalObjects(TypeDefinition objectT, System.Collections.IDictionary cache, int n, out ManagedObject[] keep) {
+        var addrs = new ulong[n];
+        keep = new ManagedObject[n];
+        for (int i = 0; i < n; i++) {
+            var arr = objectT.CreateManagedArray(1);
+            Check(arr != null, "CreateManagedArray(System.Object, 1) returned null");
+            keep[i] = arr.Globalize();
+            addrs[i] = arr.GetAddress();
+            Check(!cache.Contains(addrs[i]), $"the wrapper CreateManagedArray returned for 0x{addrs[i]:X} is in the cache");
+        }
+        return addrs;
+    }
+
+    // A cached wrapper for each address (checked in the cache), kept or dropped.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ManagedObject[] WrapCached(System.Collections.IDictionary cache, ulong[] addrs) {
+        var ws = new ManagedObject[addrs.Length];
+        for (int i = 0; i < addrs.Length; i++) {
+            ws[i] = ManagedObject.ToManagedObject(addrs[i]);
+            Check(ws[i] != null, $"ToManagedObject(0x{addrs[i]:X}) returned null");
+            Check(ReferenceEquals(CachedTarget(cache, addrs[i]), ws[i]), $"ToManagedObject(0x{addrs[i]:X}) did not cache its wrapper");
+        }
+        return ws;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WrapCachedAndDropAll(System.Collections.IDictionary cache, ulong[] addrs) => WrapCached(cache, addrs);
+
+    // Wrappers a test disposed: Dispose() puts a wrapper into the pool with its finalizer suppressed, so they stay
+    // referenced for the rest of the run.
+    static readonly List<object> s_disposedWrappers = new();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static object[] MakeTempAddArgs(TypeDefinition vec3, out WeakReference<REFrameworkNET.ValueType> wr) {
+        var a = new REFrameworkNET.ValueType(vec3);
+        WriteF(Addr(a), 1.0f); WriteF(Addr(a) + 4, 2.0f); WriteF(Addr(a) + 8, 3.0f);
+        wr = new WeakReference<REFrameworkNET.ValueType>(a);
+        var b = new REFrameworkNET.ValueType(vec3);
+        WriteF(Addr(b), 4.0f); WriteF(Addr(b) + 4, 5.0f); WriteF(Addr(b) + 8, 6.0f);
+        return new object[] { a, b };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static InvokeRet InvokeAddWithTempArgs(Method add, TypeDefinition vec3, out WeakReference<REFrameworkNET.ValueType> wr) {
+        return add.Invoke(null, MakeTempAddArgs(vec3, out wr));
+    }
+
+    // A new ValueType allocated after padding that nothing keeps, so a compacting collection has room to move it.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static REFrameworkNET.ValueType PaddedValueType(TypeDefinition t) {
+        var pad = new byte[64][];
+        for (int i = 0; i < pad.Length; i++) pad[i] = new byte[256];
+        GC.KeepAlive(pad);
+        return new REFrameworkNET.ValueType(t);
+    }
+
+    static string Hex(List<ulong> values) => string.Join(", ", values.ConvertAll(v => "0x" + v.ToString("X")));
+
     static void RunTests() {
         var tdb = TDB.Get();
 
@@ -382,6 +812,126 @@ public class RfTestCsharp {
             return null;
         });
 
+        // When GC clears a dead cached ManagedObject's WeakReference and a new wrapper is created for the same
+        // live native address before the old wrapper's finalizer runs ReturnToPool(), ReturnToPool() must not
+        // evict the newer live wrapper from ManagedObject::Cache.
+        Test("finalizing an old ManagedObject wrapper does not evict a newer cached wrapper", () => {
+            var objectT = Type("System.Object");
+
+            // keep holds the object's reference, so RE Engine keeps it globalized (ref_count >= 1) independently of the
+            // cached wrappers below.
+            var addr = CreateGlobalizedObject(objectT, out var keep);
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+            GC.WaitForPendingFinalizers();
+
+            // Not disposed: if the blocker runs only after this test returned, it must still find both events usable
+            // (an ObjectDisposedException on the finalizer thread ends the game).
+            var entered = new ManualResetEventSlim(false);
+            var release = new ManualResetEventSlim(false);
+            ManagedObject w2 = null;
+            ManagedObject w3 = null;
+            try {
+                // Pause the finalizer thread inside FinalizerBlocker so the old cached wrapper w1 stays queued
+                // while we re-wrap the same native address into w2.
+                QueueFinalizerBlocker(entered, release);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                Check(entered.Wait(5000), "finalizer thread did not enter blocker within 5 s");
+
+                // Create cached wrapper w1, drop it, and run GC so Cache's WeakReference clears while w1 waits to finalize.
+                WrapCachedAndDrop(addr);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+
+                // Re-wrap the same live address into w2 before w1's ReturnToPool() runs.
+                w2 = ManagedObject.ToManagedObject(addr);
+                Check(w2 != null, "second ToManagedObject returned null");
+            } finally {
+                release.Set();
+            }
+
+            // Now let w1's ReturnToPool() execute on the finalizer thread.
+            GC.WaitForPendingFinalizers();
+
+            w3 = ManagedObject.ToManagedObject(addr);
+            bool same = ReferenceEquals(w2, w3);
+            GC.KeepAlive(w2);
+            GC.KeepAlive(keep);
+
+            Check(same, $"live cached wrapper for 0x{addr:X} was evicted by old wrapper's ReturnToPool()");
+            return $"cached wrapper for 0x{addr:X} preserved across old wrapper finalization";
+        });
+
+        // Control (passes on master too, #1925 review): with no newer wrapper for its address, a cached wrapper's finalizer
+        // still removes its cache entry, for each of 64 addresses, so finalized wrappers leave no entries behind.
+        Test("a finalized cached ManagedObject wrapper leaves no entry in the wrapper cache", () => {
+            var objectT = Type("System.Object");
+            var cache = WrapperCache();
+            var addrs = GlobalObjects(objectT, cache, 64, out var keep);
+            WrapCachedAndDropAll(cache, addrs);
+            CollectAndFinalize();
+            var left = EntriesLeft(cache, addrs);
+            GC.KeepAlive(keep);
+            Check(left.Count == 0, $"{left.Count} of 64 addresses still have a cache entry after their wrappers were finalized: {string.Join(", ", left)}");
+            return "64 of 64 entries removed";
+        });
+
+        // Controls (pass on master too, #1925 review) for the race the test above creates: in either case no cache entry is
+        // left once both wrappers of an address are finalized. 16 addresses whose newer wrapper is still alive when the
+        // old one is finalized (it is dropped afterwards), 16 whose newer wrapper is dead too by then.
+        Test("finalizing an old and a newer ManagedObject wrapper of one address leaves no entry in the wrapper cache", () => {
+            var objectT = Type("System.Object");
+            var cache = WrapperCache();
+            var addrs = GlobalObjects(objectT, cache, 32, out var keep);
+            var live = addrs[..16];
+            var dead = addrs[16..];
+            CollectAndFinalize();
+
+            // Not disposed: if the blocker runs only after this test, it must still find both events usable.
+            var entered = new ManualResetEventSlim(false);
+            var release = new ManualResetEventSlim(false);
+            ManagedObject[] newer = null;
+            try {
+                QueueFinalizerBlocker(entered, release);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                Check(entered.Wait(5000), "finalizer thread did not enter blocker within 5 s");
+                WrapCachedAndDropAll(cache, addrs); // the old wrappers
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                newer = WrapCached(cache, live);
+                WrapCachedAndDropAll(cache, dead);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+            } finally {
+                release.Set();
+            }
+            GC.WaitForPendingFinalizers();
+            var leftDead = EntriesLeft(cache, dead);
+            GC.KeepAlive(newer);
+            newer = null;
+            CollectAndFinalize();
+            var leftLive = EntriesLeft(cache, live);
+            GC.KeepAlive(keep);
+            Check(leftDead.Count == 0, $"{leftDead.Count} of 16 addresses whose old and newer wrappers were both dead still have a cache entry after both were finalized: {string.Join(", ", leftDead)}");
+            Check(leftLive.Count == 0, $"{leftLive.Count} of 16 addresses still have a cache entry after their newer wrapper was finalized too: {string.Join(", ", leftLive)}");
+            return "no entry left for 32 of 32 addresses";
+        });
+
+        // Control (passes on master too, #1925 review): Dispose() of a live cached wrapper runs ReturnToPool() while the
+        // cache entry still points to that wrapper, and must remove the entry, or ToManagedObject() would hand out the
+        // disposed wrapper, whose address Dispose() cleared.
+        Test("Dispose() of a cached ManagedObject wrapper removes its entry from the wrapper cache", () => {
+            var objectT = Type("System.Object");
+            var cache = WrapperCache();
+            var addr = GlobalObjects(objectT, cache, 1, out var keep)[0];
+            var w = WrapCached(cache, new[] { addr })[0];
+            w.Dispose();
+            var entry = cache.Contains(addr);
+            var again = ManagedObject.ToManagedObject(addr);
+            lock (s_disposedWrappers) { s_disposedWrappers.Add(w); s_disposedWrappers.Add(again); }
+            GC.KeepAlive(keep);
+            var detail = $"cache entry after Dispose: {entry}; ToManagedObject(0x{addr:X}) after Dispose returned address 0x{again?.GetAddress() ?? 0:X}";
+            Check(!entry, "the disposed wrapper's cache entry is still there (" + detail + ")");
+            Eq(again?.GetAddress() ?? 0, addr, "address of the wrapper ToManagedObject returns after Dispose (" + detail + ")");
+            return detail;
+        });
+
         Test("Struct arguments and struct return (via.vec3.op_Addition)", () => {
             var add = Find("via.vec3", "op_Addition(via.vec3, via.vec3)");
             var a = new REFrameworkNET.ValueType(Type("via.vec3"));
@@ -426,6 +976,47 @@ public class RfTestCsharp {
             System.Runtime.InteropServices.Marshal.WriteInt32(Addr(v), 1);
             Eq(hash.Invoke(v, new object[0]).DWord, 1u, "Monday.GetHashCode()");
             return null;
+        });
+
+        // ValueType.Ptr() / GetAddress() expose a raw pointer to the backing byte[] for native calls and field writes.
+        // Without pinning the backing array for the ValueType's lifetime (e.g. on the Pinned Object Heap), a compacting
+        // GC relocates m_data and invalidates any address obtained before collection.
+        Test("ValueType address stays fixed across compacting GC", () => {
+            var vec3 = Type("via.vec3");
+            const int count = 32;
+            var garbage = new List<byte[]>(count);
+            var values = new REFrameworkNET.ValueType[count];
+            var before = new ulong[count];
+
+            for (int i = 0; i < count; i++) {
+                // Allocate disposable padding before each ValueType so Gen0 compaction has free space to slide into.
+                garbage.Add(new byte[256]);
+                var v = new REFrameworkNET.ValueType(vec3);
+                WriteF(Addr(v), i + 1.5f);
+                values[i] = v;
+                before[i] = v.GetAddress();
+            }
+
+            garbage.Clear();
+            garbage = null;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+
+            int moved = 0;
+            string firstMove = null;
+            for (int i = 0; i < count; i++) {
+                var after = values[i].GetAddress();
+                if (after != before[i]) {
+                    if (firstMove == null) firstMove = $"[{i}] 0x{before[i]:X} -> 0x{after:X}";
+                    moved++;
+                }
+                Eq(ReadF(Addr(values[i])), i + 1.5f, $"value[{i}].x after GC");
+            }
+            GC.KeepAlive(values);
+
+            var detail = $"{moved} of {count} ValueTypes moved across compacting GC" +
+                         (firstMove != null ? $" (first: {firstMove})" : "");
+            Eq(moved, 0, detail);
+            return detail;
         });
 
         Test("MethodHook: args, changing an arg, replacing the return", () => {
@@ -492,6 +1083,119 @@ public class RfTestCsharp {
 
         PrimitiveArgumentTests();
         NumberArgumentTests();
+
+        // ValueType arguments are passed to m_method->invoke() as raw pointers in args2[].
+        // Without keeping args alive across m_method->invoke(), Release JIT can treat args as dead
+        // after reading args->Length, letting GC collect a temporary ValueType while native code
+        // is still reading its buffer.
+        Test("ValueType argument stays alive during native Method.Invoke", () => {
+            var vec3 = Type("via.vec3");
+            var add = Find("via.vec3", "op_Addition(via.vec3, via.vec3)");
+            WeakReference<REFrameworkNET.ValueType> tracked = null;
+            bool fired = false;
+            bool aliveInHook = false;
+
+            add.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_arg_lifetime") return PreHookResult.Continue;
+                fired = true;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                aliveInHook = tracked != null && tracked.TryGetTarget(out REFrameworkNET.ValueType unused);
+                // If already collected, skip the original so native code does not read freed memory.
+                return aliveInHook ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+
+            t_armed = "vt_arg_lifetime";
+            InvokeRet r;
+            try {
+                r = InvokeAddWithTempArgs(add, vec3, out tracked);
+            } finally {
+                t_armed = null;
+            }
+
+            Check(fired, "pre-hook on via.vec3.op_Addition fired");
+            Check(aliveInHook, "temporary ValueType argument was collected by GC while Method.Invoke was still running");
+            var x = BitConverter.ToSingle(BitConverter.GetBytes(r.DWord), 0);
+            Eq(x, 5.0f, "op_Addition result x");
+            return "ValueType argument stayed rooted across forced GC inside native invoke";
+        });
+
+        // Method.Invoke gives the engine a ValueType argument as the address of the value's data (Ptr()), and the engine
+        // reads or writes the value there while the call runs. A garbage collection during the call (forced here from a
+        // pre-hook of the called method; an allocation in any C# hook, or another thread's collection while this one is
+        // in native code, does the same) must not move that data, or the original reads or writes the place it was moved
+        // from. The ValueTypes stay referenced by the test, so these test where the data is, not whether it is alive
+        // (the test above). Padding allocated before each ValueType and dropped gives a compacting collection room to
+        // slide it. When the data moved, the hook skips the original, so an unfixed build never touches the old place.
+        Test("a ValueType argument stays where the engine reads it when a GC runs inside the call", () => {
+            var vec3 = Type("via.vec3");
+            var add = Find("via.vec3", "op_Addition(via.vec3, via.vec3)");
+            var a = PaddedValueType(vec3);
+            var b = PaddedValueType(vec3);
+            WriteF(Addr(a), 1); WriteF(Addr(a) + 4, 2); WriteF(Addr(a) + 8, 3);
+            WriteF(Addr(b), 4); WriteF(Addr(b) + 4, 5); WriteF(Addr(b) + 8, 6);
+            ulong aBefore = a.GetAddress(), bBefore = b.GetAddress(), aAfter = 0, bAfter = 0;
+            var given = new List<ulong>();
+            bool fired = false;
+            add.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_move_arg") return PreHookResult.Continue;
+                fired = true;
+                foreach (var v in args) given.Add(v);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                aAfter = a.GetAddress(); bAfter = b.GetAddress();
+                return aAfter == aBefore && bAfter == bBefore ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+            t_armed = "vt_move_arg";
+            InvokeRet r;
+            try {
+                r = add.Invoke(null, new object[] { a, b });
+            } finally {
+                t_armed = null;
+            }
+            var detail = $"a 0x{aBefore:X} -> 0x{aAfter:X}, b 0x{bBefore:X} -> 0x{bAfter:X}; hook args {Hex(given)}";
+            Check(fired, "the hook fired for the test's own call");
+            Check(given.Contains(aBefore) && given.Contains(bBefore), "the original gets the ValueTypes' own addresses (" + detail + ")");
+            Eq(aAfter, aBefore, "a's data address after the GC, the address the original reads (" + detail + ")");
+            Eq(bAfter, bBefore, "b's data address after the GC, the address the original reads (" + detail + ")");
+            var bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref r, 1));
+            var sum = $"{BitConverter.ToSingle(bytes.Slice(0, 4))} {BitConverter.ToSingle(bytes.Slice(4, 4))} {BitConverter.ToSingle(bytes.Slice(8, 4))}";
+            Eq(sum, "5 7 9", "op_Addition((1 2 3), (4 5 6))");
+            GC.KeepAlive(a); GC.KeepAlive(b);
+            return detail;
+        });
+
+        // Int32's TryParse: every game has it (DD2 has no Single.TryParse, MMSF no Double.TryParse).
+        Test("an out ValueType stays where the engine writes it when a GC runs inside the call", () => {
+            var parse = Find("System.Int32", "TryParse(System.String, System.Int32)");
+            var output = PaddedValueType(Type("System.Int32"));
+            ulong before = output.GetAddress(), after = 0;
+            var given = new List<ulong>();
+            bool fired = false;
+            parse.AddHook(false).AddPre(args => {
+                if (t_armed != "vt_move_out") return PreHookResult.Continue;
+                fired = true;
+                foreach (var v in args) given.Add(v);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                after = output.GetAddress();
+                return after == before ? PreHookResult.Continue : PreHookResult.Skip;
+            });
+            t_armed = "vt_move_out";
+            bool ok;
+            try {
+                ok = parse.Invoke(null, new object[] { "-123456789", output }).Byte != 0;
+            } finally {
+                t_armed = null;
+            }
+            var detail = $"out 0x{before:X} -> 0x{after:X}; hook args {Hex(given)}";
+            Check(fired, "the hook fired for the test's own call");
+            Check(given.Contains(before), "the original gets the ValueType's own address (" + detail + ")");
+            Eq(after, before, "the out ValueType's data address after the GC, the address the original writes (" + detail + ")");
+            Check(ok, "TryParse(\"-123456789\") returned true");
+            Eq(Marshal.ReadInt32(Addr(output)), -123456789, "the value TryParse wrote to the out ValueType");
+            GC.KeepAlive(output);
+            return detail;
+        });
     }
 
     // ---------------------------------------------------------------------------------------------------------------
