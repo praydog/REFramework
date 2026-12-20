@@ -717,10 +717,17 @@ namespace sdk {
             __try {
                 ULONG64 image_base{};
                 auto* function_entry = RtlLookupFunctionEntry(frame.Rip, &image_base, nullptr);
-                PVOID handler_data{};
-                ULONG64 establisher_frame{};
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, frame.Rip, function_entry, &frame, &handler_data, &establisher_frame, nullptr);
-                caller = static_cast<uintptr_t>(frame.Rip);
+
+                if (function_entry == nullptr) {
+                    // No unwind data (generated code): a leaf, as the OS dispatcher treats it. Windows 10's
+                    // RtlVirtualUnwind faults on a NULL entry instead.
+                    caller = *reinterpret_cast<const uintptr_t*>(frame.Rsp);
+                } else {
+                    PVOID handler_data{};
+                    ULONG64 establisher_frame{};
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, frame.Rip, function_entry, &frame, &handler_data, &establisher_frame, nullptr);
+                    caller = static_cast<uintptr_t>(frame.Rip);
+                }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 caller = 0;
             }
