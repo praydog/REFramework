@@ -919,6 +919,104 @@ do
 end
 
 -------------------------------------------------------------------------------------------------------------------
+-- The key of the dump history (GitHub PR #1921, second version): the translator dumps an access violation once per
+-- faulting RIP and caller, the caller being the return address one RtlVirtualUnwind step up from the RIP, and logs a
+-- line with that caller and the number of faults so far for each suppressed repeat. A bad this or argument faults
+-- inside the engine method, so every call of that method shares the RIP; each call path's stack is worth one dump.
+-- The faults: rftest_fault_code points a System.Action's method at a fault stub of the plugin's, or at a caller of the
+-- plugin's that calls the stub (`call <stub>`): the same faulting instruction from a second native caller. Each stub
+-- comes with unwind data (as compiled code, the engine's methods among it, has) or without (as code generated at run
+-- time often has). (The history across a script reset is the plugin_regression test "an access violation dumped
+-- before a script reset is dumped again when it recurs after the reset": only the first reset happens without the
+-- user, and only the plugin runs before it.) Needs the plugin suite installed.
+-------------------------------------------------------------------------------------------------------------------
+do
+    -- A one-method System.Action pointed at fault code slot (its stub or the stub's caller). Returns the delegate (with
+    -- a reference the caller releases) and the faulting instruction's address.
+    local function delegate_at(slot, with_unwind_data, from_caller)
+        H.truthy(rftest_fault_code, "rftest_fault_code (registered by tests/plugin's rftest_plugin.dll)")
+        local d = sdk.create_delegate("System.Action", 1)
+        d:add_ref()
+        d[0] = function() end
+        local ok, rip = rftest_fault_code(d:get_address(), slot, with_unwind_data, from_caller)
+        if not ok then
+            d:release()
+            H.truthy(false, "delegate method pointed at the plugin's fault code " .. slot .. " (" .. tostring(rip) .. ")")
+        end
+        return d, rip
+    end
+
+    -- Calls d's Invoke count times; returns how many calls raised the invoke's error and the first other outcome.
+    local function call_count(d, count)
+        local raised, other = 0, nil
+        for _ = 1, count do
+            local called, err = pcall(function() d:call("Invoke") end)
+            if not called and tostring(err):find("Invoke threw an exception", 1, true) then
+                raised = raised + 1
+            elseif other == nil then
+                other = called and "returned" or tostring(err)
+            end
+        end
+        return raised, other
+    end
+
+    -- 3 faults at the stub called directly (by the engine's System.Action.Invoke), then 3 at the same stub called by
+    -- the plugin's caller.
+    local function second_caller(slot, with_unwind_data)
+        local direct, rip = delegate_at(slot, with_unwind_data, false)
+        local through, rip2 = delegate_at(slot, with_unwind_data, true)
+        local needle = string.format("RIP: %x", rip)
+        local before = rftest_log_lines(needle)
+        local raised1, other1 = call_count(direct, 3)
+        local mid = rftest_log_lines(needle)
+        local raised2, other2 = call_count(through, 3)
+        local after = rftest_log_lines(needle)
+        direct:release()
+        through:release()
+        H.truthy(before >= 0 and after >= 0, "REFramework's log readable")
+        H.eq(rip2, rip, "the faulting instruction through the caller is the stub's")
+        H.eq(raised1, 3, "direct calls that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other1) .. ")")
+        H.eq(raised2, 3, "calls through the caller that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other2) .. ")")
+        H.eq(mid - before, 1, string.format("dumps (log lines \"%s\") for 3 faults called directly", needle))
+        H.eq(after - mid, 1, string.format("dumps (log lines \"%s\") for 3 faults at the same instruction from the second caller", needle))
+        return "1 dump for each caller"
+    end
+
+    S:frame_test("an access violation at one instruction reached from a second caller logs that caller's dump", function()
+        return second_caller(0, true)
+    end)
+
+    S:frame_test("an access violation at one instruction without unwind data reached from a second caller logs that caller's dump", function()
+        return second_caller(0, false)
+    end)
+
+    S:frame_test("the line for a suppressed repeat names the caller and counts the faults at the instruction and caller", function()
+        H.truthy(rftest_log_find, "rftest_log_find (registered by tests/plugin's rftest_plugin.dll)")
+        local d, rip = delegate_at(1, true, false)
+        local needle = string.format("Access violation at RIP %x (", rip)
+        local before = rftest_log_find(needle)
+        local raised, other = call_count(d, 20)
+        local lines = rftest_log_find(needle)
+        d:release()
+        H.truthy(before ~= nil and lines ~= nil, "REFramework's log readable")
+        H.eq(raised, 20, "calls that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other) .. ")")
+        H.eq(#lines - #before, 19, string.format("suppressed-repeat lines (\"%s\") for 20 faults", needle))
+        local caller
+        for i = #before + 1, #lines do
+            local n = i - #before + 1
+            H.truthy(lines[i]:find(string.format("repeat %d;", n), 1, true),
+                string.format("suppressed repeat %d of 19 says \"repeat %d;\": %s", n - 1, n, lines[i]))
+            local c = lines[i]:match("%(caller (%x+),")
+            H.truthy(c ~= nil, "suppressed repeat " .. (n - 1) .. " names a caller: " .. lines[i])
+            caller = caller or c
+            H.eq(c, caller, "the caller in suppressed repeat " .. (n - 1))
+        end
+        H.ne(caller, "0", "the caller of a stub with unwind data")
+        return string.format("19 lines, repeats 2 to 20, caller %s", caller)
+    end)
+end
+
+-------------------------------------------------------------------------------------------------------------------
 -- Objects a script creates and keeps. The book (REManagedObject.md): "The only time you will need to manually call
 -- self:add_ref() and self:release() is when a newly created object is returned by the engine, e.g. an array". Kept
 -- the usual way, add_ref()'s result stored straight into a long-lived table, Lua finalized the wrapper while the table

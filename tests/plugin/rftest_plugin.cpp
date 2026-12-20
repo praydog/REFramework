@@ -2455,6 +2455,208 @@ int rftest_log_lines(lua_State* L) {
     return 1;
 }
 
+// rftest_log_find(needle): the lines of REFramework's log that contain needle, in order, as a table (nil when the log
+// can't be read).
+std::vector<std::string> find_log_lines(const std::string& needle, bool& found);
+
+int rftest_log_find(lua_State* L) {
+    bool found{};
+    const auto lines = find_log_lines(luaL_checkstring(L, 1), found);
+    if (!found) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, (int)lines.size(), 0);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        lua_pushstring(L, lines[i].c_str());
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+    }
+    return 1;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// Fault code with and without unwind data, for the Lua regression tests of the caller in the key of the access
+// violation dump history (VMContext::ScopedTranslator::translator keys it on the faulting RIP and the return address
+// one RtlVirtualUnwind step up). One executable page of the plugin's own, FAULT_CODE_SLOTS slots of each kind:
+//   - a stub, `mov eax, [0]; ret`, with unwind data registered (RtlAddFunctionTable) as a leaf function, as compiled
+//     code has; or the same stub without unwind data, as code generated at run time often has (rftest_fault_at's);
+//   - next to each stub a caller of its own, `sub rsp, 28h; call <stub>; add rsp, 28h; ret`, always with unwind data
+//     (the C++ exception the translator throws unwinds through it).
+// rftest_fault_code(delegate_address, slot, with_unwind_data, from_caller) points method 0 of a one-method delegate at
+// the stub, or at its caller. Returns true and the faulting instruction's address (the stub's in both cases), or false
+// and the reason.
+// ----------------------------------------------------------------------------------------------------------------
+enum class FaultUnwind { WithUnwindData, WithoutUnwindData };
+constexpr size_t FAULT_CODE_SLOTS = 4, FAULT_CODE_SLOT_SIZE = 0x40, FAULT_CODE_CALLER = 0x10;
+constexpr size_t FAULT_CODE_LEAF_INFO = 0x200, FAULT_CODE_CALLER_INFO = 0x208, FAULT_CODE_TABLE = 0x220;
+constexpr DWORD FAULT_CODE_STUB_SIZE = 8, FAULT_CODE_CALLER_SIZE = 14;
+
+size_t fault_code_slot(FaultUnwind unwind, size_t slot) {
+    return (unwind == FaultUnwind::WithUnwindData ? 0 : FAULT_CODE_SLOTS * FAULT_CODE_SLOT_SIZE) + slot * FAULT_CODE_SLOT_SIZE;
+}
+
+uint8_t* fault_code() {
+    static uint8_t* const page = []() -> uint8_t* {
+        constexpr size_t size = 0x1000;
+        const auto p = (uint8_t*)VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (p == nullptr) {
+            return nullptr;
+        }
+        constexpr uint8_t stub[] = { 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xC3 }; // mov eax, [0]; ret
+        std::vector<RUNTIME_FUNCTION> table{};
+        for (const auto unwind : { FaultUnwind::WithUnwindData, FaultUnwind::WithoutUnwindData }) {
+            for (size_t slot = 0; slot < FAULT_CODE_SLOTS; ++slot) {
+                const auto at = fault_code_slot(unwind, slot), caller = at + FAULT_CODE_CALLER;
+                memcpy(p + at, stub, sizeof(stub));
+                // sub rsp, 28h; call rel32 <stub>; add rsp, 28h; ret
+                const auto rel = (int32_t)((int64_t)at - (int64_t)(caller + 9));
+                uint8_t code[FAULT_CODE_CALLER_SIZE] = { 0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+                memcpy(code + 5, &rel, sizeof(rel));
+                memcpy(p + caller, code, sizeof(code));
+                if (unwind == FaultUnwind::WithUnwindData) {
+                    table.push_back({ (DWORD)at, (DWORD)at + FAULT_CODE_STUB_SIZE, (DWORD)FAULT_CODE_LEAF_INFO });
+                }
+                table.push_back({ (DWORD)caller, (DWORD)caller + FAULT_CODE_CALLER_SIZE, (DWORD)FAULT_CODE_CALLER_INFO });
+            }
+        }
+        // UNWIND_INFO, version 1: the leaf has no prolog; the caller's 4-byte prolog is UWOP_ALLOC_SMALL (2) of 0x28
+        // bytes (op info 0x28 / 8 - 1 = 4) ending at offset 4.
+        constexpr uint8_t leaf_info[] = { 0x01, 0x00, 0x00, 0x00 };
+        constexpr uint8_t caller_info[] = { 0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00 };
+        memcpy(p + FAULT_CODE_LEAF_INFO, leaf_info, sizeof(leaf_info));
+        memcpy(p + FAULT_CODE_CALLER_INFO, caller_info, sizeof(caller_info));
+        const auto entries = (RUNTIME_FUNCTION*)(p + FAULT_CODE_TABLE);
+        memcpy(entries, table.data(), table.size() * sizeof(RUNTIME_FUNCTION));
+        DWORD old{};
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READ, &old) || !RtlAddFunctionTable(entries, (DWORD)table.size(), (DWORD64)p)) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            return nullptr;
+        }
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+        return p;
+    }();
+    return page;
+}
+
+int rftest_fault_code(lua_State* L) {
+    const auto addr = (uintptr_t)luaL_checkinteger(L, 1);
+    const auto slot = luaL_checkinteger(L, 2);
+    luaL_argcheck(L, slot >= 0 && slot < (lua_Integer)FAULT_CODE_SLOTS, 2, "no such fault code slot");
+    const auto unwind = lua_toboolean(L, 3) ? FaultUnwind::WithUnwindData : FaultUnwind::WithoutUnwindData;
+    const auto from_caller = lua_toboolean(L, 4) != 0;
+    const auto page = fault_code();
+    if (page == nullptr) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, fmt("no executable page with unwind data for the fault code (error %lu)", GetLastError()).c_str());
+        return 2;
+    }
+    const auto stub = (uintptr_t)(page + fault_code_slot(unwind, (size_t)slot));
+    point_delegate_at(L, addr, from_caller ? stub + FAULT_CODE_CALLER : stub);
+    if (lua_toboolean(L, -2)) {
+        lua_pop(L, 1);
+        lua_pushinteger(L, (lua_Integer)stub);
+    }
+    return 2;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// The dump history across a script reset (PR #1921's second version: ScriptRunner::reset_scripts() clears it). The
+// only reset that happens without the user is the first one, which creates the Lua state; the plugin initializes
+// before it. So the plugin faults twice before it (one dump, one suppressed repeat), and once more after it, from the
+// same call path: that fault is dumped again. The faults: System.String.get_Length invoked through the plugin API on a
+// `this` in a region the plugin reserves and never makes accessible, so the method faults at its first read of the
+// object and writes nothing. A vectored exception handler records the RIP of the access violations in that region (it
+// changes nothing: the exception goes on to the translator). The log is checked for the first reset's line before the
+// first faults, so a plugin that initialized after it fails the test instead of passing it vacuously. on_pre_update
+// runs the fault after the reset once on_lua_state_created has fired (reset_scripts clears the history before it
+// creates the state); on_present records the result.
+// ----------------------------------------------------------------------------------------------------------------
+const char* const AV_RESET = "an access violation dumped before a script reset is dumped again when it recurs after the reset";
+constexpr size_t BAD_THIS_SIZE = 0x10000;
+std::atomic<uintptr_t> g_bad_this{0};
+std::atomic<uintptr_t> g_bad_this_rip{0};
+
+LONG CALLBACK bad_this_watch(EXCEPTION_POINTERS* e) {
+    const auto r = e->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 &&
+        r->ExceptionInformation[1] - g_bad_this.load() < BAD_THIS_SIZE) {
+        g_bad_this_rip = (uintptr_t)r->ExceptionAddress;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// Invokes System.String.get_Length on the reserved region count times; returns how many calls returned
+// REFRAMEWORK_ERROR_EXCEPTION, or -1 when the region or the method is missing.
+int invoke_bad_this(int count) {
+    if (g_bad_this.load() == 0) {
+        const auto p = (uintptr_t)VirtualAlloc(nullptr, BAD_THIS_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+        if (p == 0 || AddVectoredExceptionHandler(1, bad_this_watch) == nullptr) {
+            return -1;
+        }
+        g_bad_this = p;
+    }
+    const auto get_length = API::get()->tdb()->find_method("System.String", "get_Length");
+    if (get_length == nullptr) {
+        return -1;
+    }
+    int raised{};
+    for (int i = 0; i < count; ++i) {
+        reframework::InvokeRet out{};
+        raised += g_param->sdk->method->invoke((REFrameworkMethodHandle)get_length, (void*)(g_bad_this.load() + 0x100), nullptr, 0,
+            &out, sizeof(out)) == REFRAMEWORK_ERROR_EXCEPTION;
+    }
+    return raised;
+}
+
+struct AvResetBefore {
+    int reset_lines{-1}; // log lines of the first reset before the faults (want 0)
+    int raised{};
+    uintptr_t rip{};
+    int dumps{};
+    int repeats{};
+};
+AvResetBefore g_avr_before{};
+std::atomic<bool> g_avr_before_done{false};
+std::atomic<bool> g_avr_done{false};
+bool g_avr_recorded{false}; // on_present's
+Result g_avr_result{};
+
+std::string rip_dump_needle(uintptr_t rip) { return fmt("RIP: %llx", (unsigned long long)rip); }
+std::string rip_repeat_needle(uintptr_t rip) { return fmt("Access violation at RIP %llx (", (unsigned long long)rip); }
+
+// At plugin initialization, before the first script reset.
+void av_reset_before() {
+    std::filesystem::path log{};
+    auto& b = g_avr_before;
+    b.reset_lines = count_log_lines("[ScriptRunner] Initializing Lua state for the first time", log);
+    g_bad_this_rip = 0;
+    b.raised = invoke_bad_this(2);
+    b.rip = g_bad_this_rip.load();
+    if (b.rip != 0) {
+        b.dumps = count_log_lines(rip_dump_needle(b.rip), log);
+        b.repeats = count_log_lines(rip_repeat_needle(b.rip), log);
+    }
+    g_avr_before_done = true;
+}
+
+// In on_pre_update, once the first reset has created the Lua state.
+void av_reset_after() {
+    const auto& b = g_avr_before;
+    std::filesystem::path log{};
+    g_bad_this_rip = 0;
+    const auto raised = invoke_bad_this(1);
+    const auto rip = g_bad_this_rip.load();
+    const auto dumps = rip != 0 ? count_log_lines(rip_dump_needle(rip), log) - b.dumps : -1;
+    const auto repeats = rip != 0 ? count_log_lines(rip_repeat_needle(rip), log) - b.repeats : -1;
+    const auto ok = b.reset_lines == 0 && b.raised == 2 && b.rip != 0 && b.dumps == 1 && b.repeats == 1 && raised == 1 && rip == b.rip &&
+        dumps == 1 && repeats == 0;
+    g_avr_result = Result{AV_RESET, ok ? "PASS" : "FAIL", fmt("before the first reset (its log lines then: %d, want 0): %d of 2 calls raised, "
+        "RIP %llx, %d dump(s) (want 1), %d repeat line(s) (want 1); after it: %d of 1 call raised, RIP %llx, %d dump(s) (want 1), "
+        "%d repeat line(s) (want 0)", b.reset_lines, b.raised, (unsigned long long)b.rip, b.dumps, b.repeats, raised,
+        (unsigned long long)rip, dumps, repeats)};
+    g_avr_done = true;
+}
+
 // rftest_post_key(virtual_key, down) for the Lua regression suite's FreeCam tests: posts WM_KEYDOWN (down true) or
 // WM_KEYUP for the key to the game's window (the OutputWindow of the renderer data's swap chain), where REFramework's
 // window hook (REFramework::on_message) records it in the keyboard state mods read, as it does a real key press.
@@ -2489,6 +2691,8 @@ void on_lua_state_created(lua_State* L) {
     lua_register(L, "rftest_engine_call_faults", rftest_engine_call_faults);
     lua_register(L, "rftest_fault_at", rftest_fault_at);
     lua_register(L, "rftest_log_lines", rftest_log_lines);
+    lua_register(L, "rftest_log_find", rftest_log_find);
+    lua_register(L, "rftest_fault_code", rftest_fault_code);
     lua_register(L, "rftest_post_key", rftest_post_key);
     lua_register(L, "rftest_two_states_request", l_ts_request);
     lua_register(L, "rftest_two_states_begin", l_ts_begin);
@@ -2962,7 +3166,9 @@ bool on_message_frame(void*, unsigned int, unsigned long long, long long) {
 // The lines of REFramework's log that contain needle, or -1 when it can't be read. The log is re2_framework_log.txt in
 // the game folder, or in %APPDATA%\REFramework\<executable name> where REFramework can't write the game folder;
 // REFramework flushes it at every line.
-int count_log_lines(const std::string& needle, std::filesystem::path& path) {
+// Calls fn(line) for each line of REFramework's log and returns true, or returns false when it can't be read.
+template <typename Fn>
+bool for_each_log_line(std::filesystem::path& path, Fn&& fn) {
     std::vector<std::filesystem::path> candidates{game_dir() / "re2_framework_log.txt"};
     wchar_t exe[MAX_PATH]{}, appdata[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -2975,13 +3181,28 @@ int count_log_lines(const std::string& needle, std::filesystem::path& path) {
             continue;
         }
         path = candidate;
-        int count{};
         for (std::string line; std::getline(f, line);) {
-            count += line.find(needle) != std::string::npos;
+            fn(line);
         }
-        return count;
+        return true;
     }
-    return -1;
+    return false;
+}
+
+int count_log_lines(const std::string& needle, std::filesystem::path& path) {
+    int count{};
+    return for_each_log_line(path, [&](const std::string& line) { count += line.find(needle) != std::string::npos; }) ? count : -1;
+}
+
+std::vector<std::string> find_log_lines(const std::string& needle, bool& found) {
+    std::vector<std::string> lines{};
+    std::filesystem::path path{};
+    found = for_each_log_line(path, [&](const std::string& line) {
+        if (line.find(needle) != std::string::npos) {
+            lines.push_back(line);
+        }
+    });
+    return lines;
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -3149,6 +3370,10 @@ void on_pre_update() {
     if (!g_ts_done && g_stage.load() == Stage::TwoStates) {
         two_states_step();
     }
+
+    if (!g_avr_done && g_avr_before_done.load() && g_lua_created.load() > 0) {
+        av_reset_after();
+    }
 }
 
 bool lua_suites_done();
@@ -3201,6 +3426,12 @@ void on_present() {
         g_mf_exception_recorded = true;
         g_regression.set(g_mf_exception_result.name, g_mf_exception_result.status.c_str(), g_mf_exception_result.detail);
         g_regression.write();
+    }
+
+    // The script reset dump test's result, once the game thread has run its fault after the reset.
+    if (g_avr_done && !g_avr_recorded) {
+        g_avr_recorded = true;
+        g_regression.set(g_avr_result.name, g_avr_result.status.c_str(), g_avr_result.detail);
     }
 
     // The left-open test's result, once the game thread is done with it.
@@ -3273,6 +3504,9 @@ void on_present() {
             g_regression.set(PRESENT_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(MF_EXCEPTION, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(MF_LEFT_OPEN, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            if (!g_avr_recorded) {
+                g_regression.set(AV_RESET, "FAIL", "pending: the fault after the first script reset did not run (on_lua_state_created never fired?)");
+            }
             g_regression.set(MF_SHUTDOWN, "FAIL", "at shutdown: not run (the game exited without running its TerminateScene entry, "
                 "REFramework did not call on_pre_application_entry(TerminateScene), or the game ended before the result was written)");
             g_regression.write();
@@ -3421,6 +3655,7 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
     g_reset_cb_registered = f->on_device_reset(on_device_reset_counted);
     f->on_pre_gui_draw_element((REFOnPreGuiDrawElementCb)on_pre_gui_draw);
     f->on_message(on_message_frame);
+    av_reset_before();
     g_shutdown_seen_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (const auto t = CreateThread(nullptr, 0, shutdown_result_thread, nullptr, 0, nullptr)) {
         CloseHandle(t);
