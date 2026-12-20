@@ -1185,7 +1185,7 @@ namespace sdk {
     // Live checks on the first frames, on the thread that opens them. The VM the context points at must be
     // REFramework's; the counters must be small; an open frame on this thread must show in the VM's count; and when
     // the thread holds no frame, one enter/leave pair must move the reference count 0 -> 1 -> 0 and the VM's count by
-    // exactly +1 and -1. Other threads move that count too, so an unclear pair is retried on later frames.
+    // exactly +1 and -1. Other threads move that count too, so an unclear pair is repeated at once, in the same call.
     bool validate_managed_frame(sdk::VMContext* ctx) {
         constexpr uint32_t MAX_PAIR_ATTEMPTS = 120;
         constexpr int32_t MAX_COUNT = 0x10000;
@@ -1205,7 +1205,7 @@ namespace sdk {
         auto& count = *(volatile int32_t*)((uintptr_t)vm + s_frame.vm_global_frame_count_offset);
         const auto rc0 = frame_field(ctx, s_frame.reference_count_offset);
         const auto depth0 = frame_field(ctx, s_frame.local_frame_depth_offset);
-        const auto count0 = count;
+        auto count0 = count;
 
         if (s_frame.state == FrameState::Resolved && s_frame.pair_attempts == 0) {
             spdlog::info("[ManagedFrame] live, thread {}: reference count {}, local frame depth {}, VM global frame count {}", GetCurrentThreadId(), rc0, depth0, count0);
@@ -1233,30 +1233,34 @@ namespace sdk {
             return true; // nesting into an open frame calls neither begin nor end
         }
 
-        enter_managed_frame(ctx);
-        const auto rc1 = frame_field(ctx, s_frame.reference_count_offset);
-        const auto count1 = count;
-        leave_managed_frame(ctx);
-        const auto rc2 = frame_field(ctx, s_frame.reference_count_offset);
-        const auto depth2 = frame_field(ctx, s_frame.local_frame_depth_offset);
-        const auto count2 = count;
+        // An unclear pair (another thread moved the count) is repeated here rather than on a later open: refused, it
+        // left that whole dispatch without a frame, the first one after start-up, which initializes the plugins and
+        // loads the scripts (reframework#106).
+        for (;;) {
+            enter_managed_frame(ctx);
+            const auto rc1 = frame_field(ctx, s_frame.reference_count_offset);
+            const auto count1 = count;
+            leave_managed_frame(ctx);
+            const auto rc2 = frame_field(ctx, s_frame.reference_count_offset);
+            const auto depth2 = frame_field(ctx, s_frame.local_frame_depth_offset);
+            const auto count2 = count;
 
-        if (rc1 != 1 || rc2 != 0 || depth2 != depth0 || count1 < 1) {
-            return fail(fmt::format("enter/leave pair: reference count {} -> {} -> {}, depth {} -> {}, VM count {} -> {} -> {}", rc0, rc1, rc2, depth0, depth2, count0, count1, count2));
+            if (rc1 != 1 || rc2 != 0 || depth2 != depth0 || count1 < 1) {
+                return fail(fmt::format("enter/leave pair: reference count {} -> {} -> {}, depth {} -> {}, VM count {} -> {} -> {}", rc0, rc1, rc2, depth0, depth2, count0, count1, count2));
+            }
+
+            if (count1 == count0 + 1 && count2 == count0) {
+                s_frame.pair_checked = true;
+                spdlog::info("[ManagedFrame] validated after {} pair(s): VM global frame count {} -> {} -> {}", s_frame.pair_attempts + 1, count0, count1, count2);
+                return true;
+            }
+
+            if (++s_frame.pair_attempts >= MAX_PAIR_ATTEMPTS) {
+                return fail(fmt::format("{} enter/leave pairs never moved the VM count by exactly +1/-1 (last {} -> {} -> {})", MAX_PAIR_ATTEMPTS, count0, count1, count2));
+            }
+
+            count0 = count;
         }
-
-        if (count1 == count0 + 1 && count2 == count0) {
-            s_frame.pair_checked = true;
-            spdlog::info("[ManagedFrame] validated after {} pair(s): VM global frame count {} -> {} -> {}", s_frame.pair_attempts + 1, count0, count1, count2);
-            return true;
-        }
-
-        if (++s_frame.pair_attempts >= MAX_PAIR_ATTEMPTS) {
-            return fail(fmt::format("{} enter/leave pairs never moved the VM count by exactly +1/-1 (last {} -> {} -> {})", MAX_PAIR_ATTEMPTS, count0, count1, count2));
-        }
-
-        s_frame.state = FrameState::Resolved; // unclear (another thread moved the count): try again next time
-        return false;
     }
     }
 
