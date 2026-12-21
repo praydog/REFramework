@@ -5,6 +5,7 @@
 #include "mods/APIProxy.hpp"
 #include "mods/Camera.hpp"
 #include "mods/Graphics.hpp"
+#include "mods/SF6DisplayFix.hpp"
 #include "mods/DeveloperTools.hpp"
 #include "mods/FirstPerson.hpp"
 #include "mods/FreeCam.hpp"
@@ -57,6 +58,10 @@ Mods::Mods() {
     // All games!!!!
     m_mods.emplace_back(std::make_unique<Camera>());
     m_mods.emplace_back(Graphics::get());
+
+    if (sdk::GameIdentity::get().is_sf6()) {
+        m_mods.emplace_back(SF6DisplayFix::get());
+    }
 
     {
         const auto& gi = sdk::GameIdentity::get();
