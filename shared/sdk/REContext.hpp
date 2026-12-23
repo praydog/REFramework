@@ -131,6 +131,10 @@ public:
     // waits up to 1 s for the frames open now to end; frames still open then are logged.
     static void begin_shutdown(std::string_view entry);
 
+    // Clears the per-site history ScopedTranslator::translator uses to dump each faulting RIP + caller once, so a fault
+    // from before a script reset is dumped again if it recurs after it.
+    static void clear_access_violation_dumps();
+
     class Exception : public std::exception {
     public:
         const char* what() const override {

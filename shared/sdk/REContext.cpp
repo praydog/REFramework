@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <dbghelp.h>
 
+#include <mutex>
 #include <shared_mutex>
+#include <unordered_map>
 #include <spdlog/spdlog.h>
 
 #include "utility/Scan.hpp"
@@ -683,11 +685,94 @@ namespace sdk {
         }
     }
 
+    namespace {
+        // A faulting instruction can be reached from different callers (a bad `this` faults inside the engine method,
+        // so every caller shares its RIP), and each caller's stack is worth seeing once.
+        struct AccessViolationSite {
+            uintptr_t rip{};
+            uintptr_t caller{};
+
+            bool operator==(const AccessViolationSite& other) const = default;
+        };
+
+        struct AccessViolationSiteHash {
+            size_t operator()(const AccessViolationSite& site) const {
+                const auto rip = std::hash<uintptr_t>{}(site.rip);
+                const auto caller = std::hash<uintptr_t>{}(site.caller);
+                return rip ^ (caller + 0x9e3779b9 + (rip << 6) + (rip >> 2));
+            }
+        };
+
+        std::mutex g_access_violation_sites_mutex{};
+        // Dumps written per faulting RIP + caller; the value is how many times that site has faulted.
+        std::unordered_map<AccessViolationSite, uint32_t, AccessViolationSiteHash> g_access_violation_sites{};
+        constexpr size_t kMaxTrackedAccessViolationSites = 256;
+
+        // The return address of the function containing context.Rip, i.e. where the faulting instruction was called
+        // from. One RtlVirtualUnwind step: unlike the dump it needs no symbols and no stack walk. 0 if unwinding fails.
+        uintptr_t access_violation_caller(const CONTEXT& context) {
+            CONTEXT frame = context;
+            uintptr_t caller = 0;
+
+            __try {
+                ULONG64 image_base{};
+                auto* function_entry = RtlLookupFunctionEntry(frame.Rip, &image_base, nullptr);
+                PVOID handler_data{};
+                ULONG64 establisher_frame{};
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, frame.Rip, function_entry, &frame, &handler_data, &establisher_frame, nullptr);
+                caller = static_cast<uintptr_t>(frame.Rip);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                caller = 0;
+            }
+
+            return caller;
+        }
+    }
+
+    // A failing invoke (e.g. a Lua mod calling an engine method with a bad this/argument) faults at the same
+    // instruction every time it is retried. Logging the full registers and walking the stack with DbgHelp on every
+    // retry floods the log and costs ~1-10 ms per fault, so only dump the first time each faulting RIP + caller is
+    // seen. Returns whether to dump; `repeats` is how many times the site has faulted so far (1 when it is dumped,
+    // 2 for the first suppressed repeat).
+    static bool should_dump_access_violation(uintptr_t rip, uintptr_t caller, uint32_t& repeats) {
+        const auto site = AccessViolationSite{rip, caller};
+
+        std::lock_guard lock{g_access_violation_sites_mutex};
+
+        if (const auto it = g_access_violation_sites.find(site); it != g_access_violation_sites.end()) {
+            repeats = ++it->second;
+            return false;
+        }
+
+        if (g_access_violation_sites.size() >= kMaxTrackedAccessViolationSites) {
+            repeats = 1;
+            return true; // don't suppress diagnostics we can no longer track
+        }
+
+        g_access_violation_sites.emplace(site, 1);
+        repeats = 1;
+        return true;
+    }
+
+    void sdk::VMContext::clear_access_violation_dumps() {
+        std::lock_guard lock{g_access_violation_sites_mutex};
+        g_access_violation_sites.clear();
+    }
+
     void sdk::VMContext::ScopedTranslator::translator(unsigned int code, struct ::_EXCEPTION_POINTERS* exc) {
         spdlog::info("VMContext: Caught exception code {:x}", code);
 
         switch (code) {
         case EXCEPTION_ACCESS_VIOLATION: {
+            const auto rip = (uintptr_t)exc->ContextRecord->Rip;
+            const auto caller = access_violation_caller(*exc->ContextRecord);
+            uint32_t repeats{};
+
+            if (!should_dump_access_violation(rip, caller, repeats)) {
+                spdlog::error("VMContext: Access violation at RIP {:x} (caller {:x}, repeat {}; suppressing duplicate register/callstack dump)", rip, caller, repeats);
+                break;
+            }
+
             spdlog::info("VMContext: Attempting to handle access violation. Attempting to dump callstack...");
 
             spdlog::error("RIP: {:x}", exc->ContextRecord->Rip);

@@ -22,7 +22,9 @@
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
 // its guarded write, rftest_fault_in_engine_call / rftest_engine_call_faults (a delegate method that faults inside an
-// engine frame) and the rftest_two_states_* functions the suite's helper for the two-state test calls.
+// engine frame), rftest_fault_at (a delegate method that faults at an instruction of the plugin's own),
+// rftest_log_lines (counts lines of REFramework's log) and the rftest_two_states_* functions the suite's helper for the
+// two-state test calls.
 //
 // Build: tests/plugin/build.bat (MSVC, C++20; links dependencies/lua). Install: copy rftest_plugin.dll to
 // reframework/plugins.
@@ -2583,8 +2585,9 @@ void engine_call_fault(void* ctx, void*) {
     *(volatile int32_t*)nullptr = 0;
 }
 
-int rftest_fault_in_engine_call(lua_State* L) {
-    const auto addr = (uintptr_t)luaL_checkinteger(L, 1);
+// Points method 0 of the one-method delegate at addr at target. Pushes true, or false and the reason when the delegate
+// doesn't look as expected (one method, its function inside REFramework's module).
+int point_delegate_at(lua_State* L, uintptr_t addr, uintptr_t target) {
     // sdk::Delegate (shared/sdk/REDelegate.hpp): the object header (0x10), uint32 num_methods, then the methods
     // { object, func, method }.
     const auto num_methods = addr + 0x10, func = addr + 0x20;
@@ -2605,14 +2608,77 @@ int rftest_fault_in_engine_call(lua_State* L) {
             (void*)fn_module, (void*)reframework).c_str());
         return 2;
     }
-    const auto target = (uintptr_t)&engine_call_fault;
     lua_pushboolean(L, write_guarded(func, &target, sizeof(target)));
     lua_pushstring(L, "method 0's function not writable");
     return 2;
 }
 
+int rftest_fault_in_engine_call(lua_State* L) {
+    return point_delegate_at(L, (uintptr_t)luaL_checkinteger(L, 1), (uintptr_t)&engine_call_fault);
+}
+
 int rftest_engine_call_faults(lua_State* L) {
     lua_pushinteger(L, g_engine_call_faults.load());
+    return 1;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// rftest_fault_at(delegate_address, index) for the Lua regression tests of the access violation dump in a call
+// (VMContext::ScopedTranslator::translator): points method 0 of a one-method delegate, which REFramework filled for a
+// Lua callback, at fault stub index (0 to FAULT_STUBS - 1). Returns true and the stub's address, or false and the
+// reason. Each stub is `mov eax, [0]; ret` in an executable page of the plugin's own, so the access violation's RIP is
+// the stub's address and nothing else in the process faults there. The stubs have no unwind data: they fault on their
+// first instruction, before touching the stack, which unwinds as a leaf function's. They touch no engine state.
+// rftest_log_lines(needle) returns how many lines of REFramework's log contain needle, or -1 when it can't be read.
+// ----------------------------------------------------------------------------------------------------------------
+constexpr size_t FAULT_STUBS = 16, FAULT_STUB_SIZE = 16;
+
+uint8_t* fault_stubs() {
+    static uint8_t* const stubs = []() -> uint8_t* {
+        constexpr size_t size = FAULT_STUBS * FAULT_STUB_SIZE;
+        const auto page = (uint8_t*)VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (page == nullptr) {
+            return nullptr;
+        }
+        constexpr uint8_t stub[] = { 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xC3 }; // mov eax, [0]; ret
+        for (size_t i = 0; i < FAULT_STUBS; ++i) {
+            memcpy(page + i * FAULT_STUB_SIZE, stub, sizeof(stub));
+        }
+        DWORD old{};
+        if (!VirtualProtect(page, size, PAGE_EXECUTE_READ, &old)) {
+            VirtualFree(page, 0, MEM_RELEASE);
+            return nullptr;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, size);
+        return page;
+    }();
+    return stubs;
+}
+
+int rftest_fault_at(lua_State* L) {
+    const auto addr = (uintptr_t)luaL_checkinteger(L, 1);
+    const auto index = luaL_checkinteger(L, 2);
+    luaL_argcheck(L, index >= 0 && index < (lua_Integer)FAULT_STUBS, 2, "no such fault stub");
+    const auto stubs = fault_stubs();
+    if (stubs == nullptr) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, fmt("no executable page for the fault stubs (error %lu)", GetLastError()).c_str());
+        return 2;
+    }
+    const auto target = (uintptr_t)(stubs + index * FAULT_STUB_SIZE);
+    point_delegate_at(L, addr, target);
+    if (lua_toboolean(L, -2)) {
+        lua_pop(L, 1);
+        lua_pushinteger(L, (lua_Integer)target);
+    }
+    return 2;
+}
+
+int count_log_lines(const std::string& needle, std::filesystem::path& path);
+
+int rftest_log_lines(lua_State* L) {
+    std::filesystem::path path{};
+    lua_pushinteger(L, count_log_lines(luaL_checkstring(L, 1), path));
     return 1;
 }
 
@@ -2648,6 +2714,8 @@ void on_lua_state_created(lua_State* L) {
     lua_register(L, "rftest_poke", rftest_poke);
     lua_register(L, "rftest_fault_in_engine_call", rftest_fault_in_engine_call);
     lua_register(L, "rftest_engine_call_faults", rftest_engine_call_faults);
+    lua_register(L, "rftest_fault_at", rftest_fault_at);
+    lua_register(L, "rftest_log_lines", rftest_log_lines);
     lua_register(L, "rftest_post_key", rftest_post_key);
     lua_register(L, "rftest_two_states_request", l_ts_request);
     lua_register(L, "rftest_two_states_begin", l_ts_begin);
