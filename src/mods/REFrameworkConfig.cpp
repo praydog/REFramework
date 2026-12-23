@@ -16,8 +16,13 @@ std::optional<std::string> REFrameworkConfig::on_initialize() {
     const auto fonts_path = REFramework::get_persistent_dir() / "reframework" / "fonts";
     fs::create_directories(fonts_path);
 
-    for (const auto& entry : fs::directory_iterator(fonts_path)) {
-        if (fs::is_regular_file(entry)) {
+    // Non-throwing overloads: an entry that can't be read (e.g. a link whose target is denied) would otherwise throw
+    // out of on_initialize() and fail mod initialization entirely. Skip it and keep scanning.
+    std::error_code ec{};
+    for (auto it = fs::directory_iterator(fonts_path, ec); !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec{};
+        if (entry.is_regular_file(entry_ec)) {
             const auto ext = entry.path().extension();
             if (ext == ".otf" || ext == ".ttf") {
                 // Fonts are listed, saved and loaded by their ANSI code page names; path::string() throws for a name
@@ -28,7 +33,13 @@ std::optional<std::string> REFrameworkConfig::on_initialize() {
                     spdlog::error("[REFrameworkConfig] Skipping font {}: its name has characters the ANSI code page can't represent", utility::narrow(entry.path().wstring()));
                 }
             }
+        } else if (entry_ec) {
+            spdlog::error("[REFrameworkConfig] Skipping font {}: {}", utility::narrow(entry.path().wstring()), entry_ec.message());
         }
+    }
+
+    if (ec) {
+        spdlog::error("[REFrameworkConfig] Could not scan fonts directory {}: {}", utility::narrow(fonts_path.wstring()), ec.message());
     }
 
     m_font_file = ModComboString::create(generate_name("FontFile"), fonts, "DEFAULT");

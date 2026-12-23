@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sdk/GameIdentity.hpp>
+#include <atomic>
 #include <deque>
 #include <unordered_set>
 #include <spdlog/spdlog.h>
@@ -66,6 +67,7 @@ private:
     std::unordered_set<size_t> m_files_on_disk{};
     std::unordered_set<size_t> m_seen_files{};
     std::shared_mutex m_files_on_disk_mutex{};
+    std::atomic<uint32_t> m_existence_cache_generation{0}; // bumped whenever the existence cache is cleared
 
     std::unique_ptr<FunctionHook> m_path_to_hash_hook{nullptr};
 
