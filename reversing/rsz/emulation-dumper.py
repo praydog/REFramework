@@ -455,10 +455,17 @@ def hook_code(emu, address, size, frame):
             lex = frame["call_stack"][-1]["last_executed_addr"]
 
         if len(frame["call_stack"]) == 1:
-            cur_hist = frame["call_stack"][0]["history"]
+            top_frame = frame["call_stack"][0]
+            cur_hist = top_frame["history"]
+            is_new = address not in cur_hist
 
-            # We just left a loop
-            if address not in cur_hist.keys() and lex in cur_hist.keys() and cur_hist[lex] > 1:
+            # Initialization loops can match the list count without reading any fields.
+            if (
+                is_new
+                and lex in cur_hist
+                and cur_hist[lex] > 1
+                and len(frame["layout"]) > top_frame["loop_layout_size"]
+            ):
                 list_size = cur_hist[lex] + 1
 
                 # Corrections for for loops vs do while loops
@@ -506,6 +513,9 @@ def hook_code(emu, address, size, frame):
                     list_layout["element_size"] = int((element_layout["offset"] - list_layout["offset"]) / FILL_BYTE)
 
                     # print("LIST DETECTED")
+
+            if is_new:
+                top_frame["loop_layout_size"] = len(frame["layout"])
 
         # easy way to wait until after insn executes to read stuff
         if lex > 0:
