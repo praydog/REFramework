@@ -30,6 +30,9 @@ public:
     }
 
     bool hook_method(uint32_t index, void* destination);
+    // Puts the method's original function back in its slot; unlike hook_method(), it is not a new hook and does not log one.
+    // Only restores while the slot still holds expected_current: another hook may have taken the slot since.
+    bool restore_method(uint32_t index, void* expected_current);
 
     template<typename T>
     T get_original(uint32_t index) {

@@ -21,8 +21,7 @@ FunctionHookMinHook::FunctionHookMinHook(Address target, Address destination)
         g_isMinHookInitialized = true;
     }
 
-    // Check before MH_CreateHook: it would decode the ARM64 code as x86-64 to build a trampoline,
-    // and a created-but-never-enabled hook can't be removed (MH_DisableHook fails first in remove()).
+    // Check before MH_CreateHook: it would decode the ARM64 code as x86-64 to build a trampoline.
     if (utility::is_arm64ec_code(target.as<uintptr_t>())) {
         spdlog::error("Failed to hook {:p}: target is ARM64EC code", target.ptr());
         return;
@@ -50,12 +49,22 @@ bool FunctionHookMinHook::create() {
         return false;
     }
 
-    if (auto status = MH_EnableHook((LPVOID)m_target); status != MH_OK) {
+    const auto status = MH_EnableHook((LPVOID)m_target);
+
+    // Already enabled: idempotent, like FunctionHook::create().
+    if (status == MH_ERROR_ENABLED) {
+        return true;
+    }
+
+    if (status != MH_OK) {
+        spdlog::error("Failed to hook {:x}: {}", m_target, MH_StatusToString(status));
+
+        // The hook was created in the constructor: MH_RemoveHook also removes one that was never enabled.
+        MH_RemoveHook((LPVOID)m_target);
+
         m_original = 0;
         m_destination = 0;
         m_target = 0;
-
-        spdlog::error("Failed to hook {:x}: {}", m_target, MH_StatusToString(status));
         return false;
     }
 
@@ -69,9 +78,14 @@ bool FunctionHookMinHook::remove() {
         return true;
     }
 
-    // Disable then remove the hook.
-    if (MH_DisableHook((LPVOID)m_target) != MH_OK ||
-        MH_RemoveHook((LPVOID)m_target) != MH_OK) {
+    // Disable then remove the hook. MH_DisableHook reports MH_ERROR_DISABLED for a hook that was
+    // never enabled; MH_RemoveHook removes it all the same.
+    const auto disable_status = MH_DisableHook((LPVOID)m_target);
+    if (disable_status != MH_OK && disable_status != MH_ERROR_DISABLED) {
+        return false;
+    }
+
+    if (MH_RemoveHook((LPVOID)m_target) != MH_OK) {
         return false;
     }
 

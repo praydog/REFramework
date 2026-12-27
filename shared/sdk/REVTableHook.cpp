@@ -154,4 +154,31 @@ bool REVTableHook::hook_method(uint32_t index, void* destination) {
     m_new_vtable[index] = destination;
     return true;
 }
+
+bool REVTableHook::restore_method(uint32_t index, void* expected_current) {
+    if (!m_hooked) {
+        spdlog::error("[REVTableHook] Hook not initialized, cannot restore method.");
+        return false;
+    }
+
+    if (index >= m_new_vtable.size()) {
+        spdlog::error("[REVTableHook] Index {} is >= than maximum of {}", index, m_new_vtable.size());
+        return false;
+    }
+
+    if (m_original_vtable[index] == nullptr) {
+        spdlog::error("[REVTableHook] Cannot restore method {}: original function is null.", index);
+        return false;
+    }
+
+    if (m_new_vtable[index] != expected_current) {
+        spdlog::info("[REVTableHook] Not restoring method {}: it holds {:x}, not {:x}", index, (uintptr_t)m_new_vtable[index], (uintptr_t)expected_current);
+        return false;
+    }
+
+    spdlog::info("[REVTableHook] Restoring method {} (currently {:x}) to original {:x}", index, (uintptr_t)m_new_vtable[index], (uintptr_t)m_original_vtable[index]);
+
+    m_new_vtable[index] = m_original_vtable[index];
+    return true;
+}
 }

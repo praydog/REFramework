@@ -37,6 +37,14 @@ Scenarios:
   UnicodeFontName    The same name for a font in reframework\fonts: REFramework must still initialize.
   UnicodePluginName  The same kind of name for a DLL in reframework\plugins that is not a plugin, sorted before
                    rftest_plugin.dll: REFramework must skip it and still load the plugins after it.
+  DeniedFontLink     A symbolic link in reframework\fonts whose target the user may not read (a file in a folder of
+                   the runner's with a deny entry for the current user): REFramework must still initialize.
+  DeniedScriptLink   The same link in reframework\autorun, named like a script: REFramework must report it with its
+                   script error box ("ScriptRunner Message", naming rftest_denied.lua), and once the box is closed the
+                   other scripts must load. The runner closes the box (tools\Watch-MessageBoxes.ps1) and records its text.
+  DeniedPluginLink   The same link in reframework\plugins, named like a DLL that sorts before rftest_plugin.dll: the
+                   plugins after it must still load (the DLL fails to load and is listed as a load error).
+                   The Denied* scenarios create a symbolic link: run them elevated or with Developer Mode on.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tests\run\Run-RFTests.ps1 -Game re2 -Build C:\builds\dinput8.dll
@@ -54,7 +62,8 @@ param(
     # The game's install folder, instead of -Game.
     [string] $GameDir,
     [ValidateSet('Run', 'Install', 'Wait', 'Collect', 'Uninstall')] [string] $Action = 'Run',
-    [ValidateSet('Normal', 'MalformedConfig', 'UnicodeFileNames', 'UnicodeScriptName', 'UnicodeFontName', 'UnicodePluginName')] [string] $Scenario = 'Normal',
+    [ValidateSet('Normal', 'MalformedConfig', 'UnicodeFileNames', 'UnicodeScriptName', 'UnicodeFontName', 'UnicodePluginName',
+        'DeniedFontLink', 'DeniedScriptLink', 'DeniedPluginLink')] [string] $Scenario = 'Normal',
     [string[]] $Suites = @('api', 'regression', 'plugin'),
     # REFramework build (dinput8.dll) to install for the run. Default: local.json "build", else the game's own.
     [string] $Build,
@@ -116,6 +125,18 @@ $UnicodeEntry = @{
     UnicodeFontName = Join-Path $Rf "fonts\rftest_$UnicodeName.ttf"
     UnicodePluginName = Join-Path $Plugins "rftest_a$UnicodeName.dll"
 }[$Scenario]
+# -Scenario Denied*: a symbolic link to a file in $State\denied, a folder the current user is denied listing, reading
+# and traversing. Install creates both (and notes that in $State), Uninstall removes the link, the deny entry and the folder.
+$DeniedLink = @{
+    DeniedFontLink = Join-Path $Rf 'fonts\rftest_denied.ttf'
+    DeniedScriptLink = Join-Path $Autorun 'rftest_denied.lua'
+    DeniedPluginLink = Join-Path $Plugins 'rftest_a_denied.dll'
+}[$Scenario]
+$DeniedDir = Join-Path $State 'denied'
+# -Scenario DeniedScriptLink: the "ScriptRunner Message" boxes seen during the run, one line each (Watch-MessageBoxes.ps1
+# writes them and closes each box; it stops when the stop file appears).
+$MessageBoxLog = Join-Path $State 'messageboxes.txt'
+$MessageBoxStop = Join-Path $State 'messageboxes.stop'
 $CSharpPluginFiles = 'REFramework.NET.dll', 'REFramework.NET.runtimeconfig.json', 'Ijwhost.dll'
 $CSharpDependencyFiles = 'AssemblyGenerator.dll', 'REFCoreDeps.dll', 'Microsoft.CodeAnalysis.CSharp.dll', 'Microsoft.CodeAnalysis.dll',
     'Hexa.NET.ImGui.dll', 'HexaGen.Runtime.dll'
@@ -234,6 +255,20 @@ function Install-Suites {
         [IO.File]::WriteAllText($UnicodeEntry, "rftest -Scenario ${Scenario}: only the name matters`n")
         Set-Content -LiteralPath (Join-Path $State 'unicode-entry-created.txt') -Value ''
     }
+    if ($DeniedLink -and -not (Test-Path -LiteralPath $DeniedLink)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -LiteralPath $DeniedLink), $DeniedDir | Out-Null
+        $target = Join-Path $DeniedDir 'target.bin'
+        [IO.File]::WriteAllText($target, "rftest -Scenario ${Scenario}: the link's target, which the game may not read`n")
+        New-Item -ItemType SymbolicLink -Path $DeniedLink -Target $target | Out-Null
+        Set-Content -LiteralPath (Join-Path $State 'denied-link-created.txt') -Value ''
+        # The user may change the folder's permissions, so Uninstall can take the deny entry off again from a token that is
+        # not the folder's owner: an elevated Install makes the folder Administrators', and a later Uninstall from a
+        # non-elevated shell otherwise can neither remove the entry nor list the folder to delete it.
+        & icacls $DeniedDir /grant "$($env:USERNAME):(WDAC)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls could not let $env:USERNAME change the permissions of $DeniedDir" }
+        & icacls $DeniedDir /deny "$($env:USERNAME):(OI)(CI)(RD,RA,REA,X)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls could not deny $env:USERNAME access to $DeniedDir" }
+    }
     Write-Host "installed suites ($($Suites -join ', '), scenario $Scenario) into $Rf"
 }
 
@@ -257,6 +292,12 @@ function Uninstall-Suites {
             Move-Item -LiteralPath $generated -Destination $kept
         } catch { Write-Warning "could not keep the reference assemblies: $_" }
     }
+    # The Denied* link first (only the link, never its target), then the deny entry, so the folder can go with $State.
+    if (Test-Path -LiteralPath (Join-Path $State 'denied-link-created.txt')) {
+        $link = Get-Item -LiteralPath $DeniedLink -Force -ErrorAction SilentlyContinue
+        if ($link -and $link.LinkType -eq 'SymbolicLink') { $link.Delete() }
+    }
+    if (Test-Path -LiteralPath $DeniedDir) { & icacls $DeniedDir /remove:d $env:USERNAME /T | Out-Null }
     # A file or folder can stay in use for a moment after the game exits; retry, and name whatever still can't go.
     $new = @()
     for ($try = 0; $try -lt 5; ++$try) {
@@ -285,6 +326,20 @@ function Uninstall-Suites {
     Restore-RFBuild -GameDir $GameDir
     Remove-Item -LiteralPath $State -Recurse -Force
     Write-Host "removed suites from $Rf"
+}
+
+# The box watcher runs on the user's desktop, where the game shows its boxes; only DeniedScriptLink expects one.
+function Start-MessageBoxWatch {
+    if ($Scenario -ne 'DeniedScriptLink') { return }
+    Remove-Item -LiteralPath $MessageBoxStop -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText($MessageBoxLog, '')
+    Invoke-ScriptInDesktopSession -Script (Join-Path $PSScriptRoot 'tools\Watch-MessageBoxes.ps1') -Arguments "-Log `"$MessageBoxLog`" -StopFile `"$MessageBoxStop`" -Seconds $($TimeoutSeconds + 120)"
+}
+
+function Stop-MessageBoxWatch {
+    if ($Scenario -ne 'DeniedScriptLink' -or -not (Test-Path -LiteralPath $State) -or (Test-Path -LiteralPath $MessageBoxStop)) { return }
+    Set-Content -LiteralPath $MessageBoxStop -Value ''
+    Start-Sleep 2 # the watcher polls every 0.5 s; it writes each box's line before closing it
 }
 
 function Get-GameProcesses { Get-GameProcess -GameDir $GameDir }
@@ -399,6 +454,24 @@ function Get-Summary {
         $rows += [pscustomobject]@{ Suite = 'unicode'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "$(Split-Path -Leaf (Split-Path -LiteralPath $UnicodeEntry)) entry present: $ok" }
         if (-not $ok) { $failed += "unicode: the file with a non-ANSI name ($Scenario) was not there during the run" }
     }
+    if ($DeniedLink) {
+        # As for unicode: the suites producing results is the check; this row makes sure the link was there and its
+        # target unreadable for the run.
+        $link = Get-Item -LiteralPath $DeniedLink -Force -ErrorAction SilentlyContinue
+        $denied = $false
+        try { [void][IO.File]::ReadAllBytes($DeniedLink) } catch [UnauthorizedAccessException] { $denied = $true } catch { }
+        $ok = $link -and $link.LinkType -eq 'SymbolicLink' -and $denied
+        $rows += [pscustomobject]@{ Suite = 'denied'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "$(Split-Path -Leaf (Split-Path -LiteralPath $DeniedLink)) link present: $([bool]$link), target denied: $denied" }
+        if (-not $ok) { $failed += "denied: the link with an unreadable target ($Scenario) was not there during the run" }
+        if ($Scenario -eq 'DeniedScriptLink') {
+            # REFramework reports a script it cannot open with its script error box; every box of the run must be that one.
+            $boxes = @(if (Test-Path -LiteralPath $MessageBoxLog) { Get-Content -LiteralPath $MessageBoxLog | Where-Object { $_ } })
+            $named = @($boxes | Where-Object { $_ -like '*rftest_denied.lua*' })
+            $ok = $boxes.Count -ge 1 -and $named.Count -eq $boxes.Count
+            $rows += [pscustomobject]@{ Suite = 'denied'; Pass = [int]$ok; Fail = [int](-not $ok); Skip = 0; Note = "script error boxes: $($boxes.Count), naming rftest_denied.lua: $($named.Count)" }
+            if (-not $ok) { $failed += "denied: want REFramework's script error box naming rftest_denied.lua (and no other box); saw $($boxes.Count): $($boxes -join ' || ')" }
+        }
+    }
     $crash = Get-CrashNote
     if ($crash) { $failed += $crash }
     return [pscustomobject]@{ Rows = $rows; Failed = $failed; Skipped = $skipped; Crash = $crash }
@@ -445,18 +518,21 @@ switch ($Action) {
     'Install' { Test-InstallInputs; Install-Suites }
     'Uninstall' { Uninstall-Suites }
     'Collect' { $s = Get-Summary; Save-Results $s; exit [int]($s.Failed.Count -gt 0) }
-    'Wait' { [void](Wait-Results); $s = Get-Summary; Save-Results $s; exit [int]($s.Failed.Count -gt 0) }
+    'Wait' { Start-MessageBoxWatch; [void](Wait-Results); Stop-MessageBoxWatch; $s = Get-Summary; Save-Results $s; exit [int]($s.Failed.Count -gt 0) }
     'Run' {
         if (Get-GameProcesses) { throw 'the game is already running; close it first' }
         Test-InstallInputs
         try {
             Install-Suites
+            Start-MessageBoxWatch
             Start-Game
             [void](Wait-Results)
+            Stop-MessageBoxWatch
             Stop-Game
             $s = Get-Summary
             Save-Results $s
         } finally {
+            Stop-MessageBoxWatch
             Stop-Game
             Uninstall-Suites
         }
