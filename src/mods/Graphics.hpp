@@ -60,6 +60,23 @@ private:
     void do_ultrawide_fov_restore(bool force = false);
     void set_ultrawide_fov(bool enable);
 
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+    void fix_mhwilds_resolution_reset();
+
+    enum class MHWildsResolutionState : uint8_t {
+        WAITING_FOR_RESET,
+        WAITING_FOR_RESTORE,
+        DONE
+    };
+
+    struct {
+        MHWildsResolutionState state{ MHWildsResolutionState::WAITING_FOR_RESET };
+        std::optional<Vector2f> initial{};
+        Vector2f target{};
+        std::optional<std::chrono::steady_clock::time_point> deadline{};
+    } m_mhwilds_resolution{};
+#endif
+
 #if defined(REFRAMEWORK_UNIVERSAL) || TDB_VER >= 69
     void setup_path_trace_hook();
     void setup_shader_interception_hook();
@@ -188,6 +205,7 @@ private:
 #if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
     const ModToggle::Ptr m_ultrawide_vertical_fov{ ModToggle::create(generate_name("UltrawideFixVerticalFOV_V2"), true) };
     const ModSlider::Ptr m_ultrawide_ui_correction{ ModSlider::create(generate_name("UltrawideUICorrection"), 0.0f, 100.0f, 100.0f) };
+    const ModToggle::Ptr m_mhwilds_fix_resolution_reset{ ModToggle::create(generate_name("MHWildsFixResolutionReset"), false) };
 #else
     const ModToggle::Ptr m_ultrawide_vertical_fov{ ModToggle::create(generate_name("UltrawideFixVerticalFOV_V2"), false) };
 #endif
@@ -314,6 +332,7 @@ private:
         *m_ultrawide_constrain_child_ui,
 #if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
         *m_ultrawide_ui_correction,
+        *m_mhwilds_fix_resolution_reset,
 #endif
 
 
