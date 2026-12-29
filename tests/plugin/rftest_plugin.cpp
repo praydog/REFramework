@@ -14,7 +14,7 @@
 // state calling on its own thread while the main state calls), the three swap chain tests (swap chains the plugin
 // creates for a window of its own and for the game's window; the second and third deadlock the game without the fix)
 // and the three tests of Presents for a window of the plugin's own (the second and third deadlock the game without the
-// fixes) run after them, in that order, and are pre-recorded with them.
+// fixes) run after them, in that order, and are pre-recorded with them. The device change tests run last.
 // The managed frame test at the game's teardown runs in the game's TerminateScene entry, while the runner closes the
 // game: it is pre-recorded as FAIL ("at shutdown:", which the runner does not wait for); the callback only records what
 // it sees, and a worker thread replaces the result.
@@ -28,7 +28,10 @@
 // reframework/plugins.
 
 #include <windows.h>
+#include <dbt.h>
 #include <dxgi1_2.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2465,10 +2468,127 @@ bool pc_present_step(int stage_frame) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// Device changes (#1298). The engine lists its DirectInput controllers (IDirectInput8W::EnumDevices) again only when its
+// window gets a WM_DEVICECHANGE it cares about: DBT_DEVNODES_CHANGED, or the arrival or removal of any device interface.
+// REFramework keeps most of them from the game (each one costs a stutter, also for a disk), and let only XUSB devices
+// (Xbox controllers) through. Any other controller, like a DualShock 4, a DualSense or most Bluetooth ones, is a HID
+// device: once disconnected it stayed dead in DMC5 until the game was restarted. The thread here sends the game's window
+// the messages Windows sends and counts the EnumDevices calls in the process. Not by caller: Steam's overlay wraps the
+// game's IDirectInput8W and makes the call for it, one for one. Without a message there must be none. The XUSB count is
+// only reported: DMC5 (TDB 67) lists its DirectInput controllers for any device, Onimusha WotS (TDB 82) for HID ones only.
+// ----------------------------------------------------------------------------------------------------------------
+const char* const DC_HID = "the game lists its controllers again when a HID device arrives and when one is removed";
+const char* const DC_OTHER = "the game does not list its controllers again when a disk arrives (control)";
+constexpr GUID DC_IID_IDIRECTINPUT8W{0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+constexpr GUID DC_INTERFACE_HID{0x4D1E55B2, 0xF16F, 0x11CF, {0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
+constexpr GUID DC_INTERFACE_XUSB{0xEC87F1E3, 0xC13B, 0x4100, {0xB5, 0xF7, 0x8B, 0x84, 0xD5, 0x42, 0x60, 0xCB}};
+constexpr GUID DC_INTERFACE_DISK{0x53F56307, 0xB6BF, 0x11D0, {0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B}};
+constexpr size_t DC_ENUM_DEVICES_SLOT = 4; // IDirectInput8W: IUnknown's three, CreateDevice, EnumDevices
+constexpr DWORD DC_LIST_BOUND_MS = 3000;   // how long the game may take to list its controllers after a message
+constexpr DWORD DC_QUIET_MS = 1000;        // between two messages, for the calls of the first one to end
+constexpr int DC_BUDGET_FRAMES = 6000;
+
+using EnumDevicesFn = HRESULT(WINAPI*)(IDirectInput8W*, DWORD, LPDIENUMDEVICESCALLBACKW, LPVOID, DWORD);
+EnumDevicesFn g_dc_enum_devices{};
+std::atomic<int> g_dc_calls{0};
+std::atomic<bool> g_dc_done{false};
+struct DeviceChangeTest {
+    std::string error{};
+    int idle{}, xusb{}, disk{}, hid_arrival{}, hid_removal{}; // EnumDevices calls after each message
+};
+DeviceChangeTest g_dc{};
+
+HRESULT WINAPI dc_enum_devices(IDirectInput8W* self, DWORD type, LPDIENUMDEVICESCALLBACKW callback, LPVOID context, DWORD flags) {
+    ++g_dc_calls;
+    return g_dc_enum_devices(self, type, callback, context, flags);
+}
+
+// Every IDirectInput8W of the system's dinput8.dll has the same method table, the one behind the game's too.
+void** dc_enum_devices_slot() {
+    wchar_t path[MAX_PATH]{};
+    GetSystemDirectoryW(path, MAX_PATH);
+    const auto dinput8 = LoadLibraryW((std::wstring{path} + L"\\dinput8.dll").c_str());
+    const auto create = dinput8 != nullptr ? (decltype(&DirectInput8Create))GetProcAddress(dinput8, "DirectInput8Create") : nullptr;
+    IDirectInput8W* dinput{};
+    if (create == nullptr || FAILED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, DC_IID_IDIRECTINPUT8W, (void**)&dinput, nullptr))) {
+        return nullptr;
+    }
+    const auto slot = *(void***)dinput + DC_ENUM_DEVICES_SLOT;
+    dinput->Release();
+    return slot;
+}
+
+void dc_write_slot(void** slot, void* value) {
+    DWORD protect{};
+    VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protect);
+    InterlockedExchangePointer(slot, value);
+    VirtualProtect(slot, sizeof(void*), protect, &protect);
+}
+
+// The EnumDevices calls within DC_LIST_BOUND_MS of the message, or of now without one (event 0).
+int dc_calls_after(HWND wnd, WPARAM event, const GUID& interface_class) {
+    Sleep(DC_QUIET_MS);
+    g_dc_calls = 0;
+    if (event != 0) {
+        DEV_BROADCAST_DEVICEINTERFACE_W device{};
+        device.dbcc_size = sizeof(device);
+        device.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        device.dbcc_classguid = interface_class;
+        // As Windows sends it: a sent message (one with a pointer can't be posted).
+        DWORD_PTR result{};
+        if (SendMessageTimeoutW(wnd, WM_DEVICECHANGE, event, (LPARAM)&device, SMTO_NORMAL, 5000, &result) == 0) {
+            g_dc.error = fmt("the game's window did not take WM_DEVICECHANGE, error %lu", GetLastError());
+        }
+    }
+    Sleep(DC_LIST_BOUND_MS);
+    return g_dc_calls;
+}
+
+DWORD WINAPI dc_thread(LPVOID) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+    const auto slot = dc_enum_devices_slot();
+    if (swapchain == nullptr || FAILED(swapchain->GetDesc(&desc)) || desc.OutputWindow == nullptr) {
+        g_dc.error = "no game window (renderer data's swap chain)";
+    } else if (slot == nullptr) {
+        g_dc.error = "no IDirectInput8W from the system's dinput8.dll";
+    } else {
+        g_dc_enum_devices = (EnumDevicesFn)*slot;
+        dc_write_slot(slot, (void*)&dc_enum_devices);
+        g_dc.idle = dc_calls_after(desc.OutputWindow, 0, {});
+        g_dc.xusb = dc_calls_after(desc.OutputWindow, DBT_DEVICEARRIVAL, DC_INTERFACE_XUSB);
+        g_dc.disk = dc_calls_after(desc.OutputWindow, DBT_DEVICEARRIVAL, DC_INTERFACE_DISK);
+        g_dc.hid_arrival = dc_calls_after(desc.OutputWindow, DBT_DEVICEARRIVAL, DC_INTERFACE_HID);
+        g_dc.hid_removal = dc_calls_after(desc.OutputWindow, DBT_DEVICEREMOVECOMPLETE, DC_INTERFACE_HID);
+        dc_write_slot(slot, (void*)g_dc_enum_devices);
+    }
+    g_dc_done = true;
+    return 0;
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the results are recorded).
+bool dc_present_step(int stage_frame) {
+    if (!g_dc_done) {
+        if (stage_frame > DC_BUDGET_FRAMES) {
+            for (const auto name : {DC_HID, DC_OTHER}) {
+                g_regression.record(name, false, fmt("the thread did not finish within %d presents", DC_BUDGET_FRAMES));
+            }
+            return true;
+        }
+        return false;
+    }
+    const auto detail = g_dc.error + fmt("%sEnumDevices calls in %lu ms: no message %d, XUSB arrival %d, disk arrival %d, HID arrival %d, HID removal %d",
+        g_dc.error.empty() ? "" : "; ", DC_LIST_BOUND_MS, g_dc.idle, g_dc.xusb, g_dc.disk, g_dc.hid_arrival, g_dc.hid_removal);
+    g_regression.record(DC_HID, g_dc.error.empty() && g_dc.idle == 0 && g_dc.hid_arrival > 0 && g_dc.hid_removal > 0, detail);
+    g_regression.record(DC_OTHER, g_dc.error.empty() && g_dc.idle == 0 && g_dc.disk == 0, detail);
+    return true;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // Callbacks and the test schedule
 // ----------------------------------------------------------------------------------------------------------------
 enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, ForeignSwapchain, SwapchainCycle, SwapchainResetCycle,
-    WindowFilterLate, WindowFilterNoMessages, PresentCycle, Done };
+    WindowFilterLate, WindowFilterNoMessages, PresentCycle, DeviceChange, Done };
 std::atomic<Stage> g_stage{Stage::WaitGame};
 std::atomic<int> g_stage_frame{0};
 std::atomic<bool> g_runtime_requested{false};
@@ -3436,6 +3556,8 @@ void on_present() {
             g_regression.set(WINDOW_FILTER_LATE, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(WINDOW_FILTER_NO_MESSAGES, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(PRESENT_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(DC_HID, "FAIL", "pending: did not finish");
+            g_regression.set(DC_OTHER, "FAIL", "pending: did not finish");
             g_regression.set(MF_EXCEPTION, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(MF_LEFT_OPEN, "FAIL", "pending: did not finish (crashed or hung the game?)");
             g_regression.set(MF_SHUTDOWN, "FAIL", "at shutdown: not run (the game exited without running its TerminateScene entry, "
@@ -3548,6 +3670,15 @@ void on_present() {
 
     case Stage::PresentCycle:
         if (pc_present_step(g_stage_frame)) {
+            g_regression.write();
+            CreateThread(nullptr, 0, dc_thread, nullptr, 0, nullptr);
+            g_stage = Stage::DeviceChange;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::DeviceChange:
+        if (dc_present_step(g_stage_frame)) {
             g_regression.write();
             g_stage = Stage::Done;
         }
