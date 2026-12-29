@@ -1305,7 +1305,8 @@ bool is_device_controller(PDEV_BROADCAST_HDR hdr, WPARAM w_param) {
     if (hdr->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE) {
         const auto d_interface = (PDEV_BROADCAST_DEVICEINTERFACE)hdr;
 
-        if (d_interface->dbcc_classguid == XUSB_INTERFACE_CLASS_GUID) {
+        // Only Xbox controllers have an XUSB interface. The others (DualShock, DualSense, most Bluetooth ones) are HID.
+        if (d_interface->dbcc_classguid == XUSB_INTERFACE_CLASS_GUID || d_interface->dbcc_classguid == GUID_DEVINTERFACE_HID) {
             spdlog::info("Event {:x}: Relevant device detected", w_param);
             return true;
         }
