@@ -130,97 +130,59 @@ void Graphics::on_lua_state_created(sol::state& lua) {
         "get_mhwilds_ultrawide_correction_value", &Graphics::get_mhwilds_ultrawide_correction_value,
         "set_mhwilds_ultrawide_correction_value", &Graphics::set_mhwilds_ultrawide_correction_value
     );
-
-if (sdk::GameIdentity::get().is_mhwilds()) {
-try {
-    lua.do_string(R"--delimiter--(local Statics = {}
-
-    function Statics.generate(typename, double_ended)
-        local double_ended = double_ended or false
-
-        local t = sdk.find_type_definition(typename)
-        if not t then return {} end
-
-        local fields = t:get_fields()
-        local enum = {}
-
-        for i, field in ipairs(fields) do
-            if field:is_static() then
-                local name = field:get_name()
-                local raw_value = field:get_data(nil)
-
-                log.info(name .. " = " .. tostring(raw_value))
-
-                enum[name] = raw_value
-
-                if double_ended then
-                    enum[raw_value] = name
-                end
-            end
-        end
-
-        return enum
-    end
-
-    local app_option_id = Statics.generate("app.Option.ID")
-    local ULTRAWIDE_UI_POS = app_option_id.ULTRAWIDE_UI_POS
-    local hook_enabled = false
-    local graphics = REFGraphics.get()
-    local last_known_correction_value = graphics:get_mhwilds_ultrawide_correction_value()
-    local first_time = true
-
-    local function enable_hook()
-        hook_enabled = true
-
-        sdk.hook(sdk.find_type_definition("app.savedata.cOptionParam"):get_method("getOptionValue(app.Option.ID)"),
-        function(args)
-            pcall(function()
-                thread.get_hook_storage()["option_id"] = sdk.to_int64(args[3])
-            end)
-        end,
-        function(retval)
-            pcall(function()
-                local option_id = thread.get_hook_storage()["option_id"] or 0
-                if (option_id == ULTRAWIDE_UI_POS) then
-                    local retval_as_int = sdk.to_int64(retval) & 0xFFFFFFFF
-
-                    -- Allow user to change value from within game menu
-                    if retval_as_int ~= last_known_correction_value and not first_time then
-                        graphics:set_mhwilds_ultrawide_correction_value(retval_as_int)
-                    else
-                        first_time = false
-                    end
-
-                    retval = sdk.to_ptr(graphics:get_mhwilds_ultrawide_correction_value())
-
-                    last_known_correction_value = retval_as_int
-                end
-            end)
-            return retval
-        end)
-
-        log.info("[Graphics] Hooked app.savedata.cOptionParam.getOptionValue(app.Option.ID)")
-    end
-
-    -- We use this to only hook if the ultrawide fix is enabled
-    re.on_frame(function()
-        if hook_enabled then
-            return
-        end
-
-        if graphics:is_ultrawide_fix_enabled() then
-            enable_hook()
-        end
-    end)
-    )--delimiter--"
-);
-} catch(const std::exception& e) {
-    spdlog::error("Error while trying to hook app.savedata.cOptionParam.getOptionValue(app.Option.ID): {}", e.what());
-} catch(...) {
-    spdlog::error("Error while trying to hook app.savedata.cOptionParam.getOptionValue(app.Option.ID): unknown error");
 }
-} // is_mhwilds()
+
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+void Graphics::setup_mhwilds_ui_position_hook() {
+    if (m_attempted_mhwilds_ui_position_hook) {
+        return;
+    }
+
+    m_attempted_mhwilds_ui_position_hook = true;
+
+    const auto option_id = sdk::get_static_field<int32_t>("app.Option.ID", "ULTRAWIDE_UI_POS");
+    const auto get_option_value = sdk::find_native_method("app.savedata.cOptionParam", "getOptionValue(app.Option.ID)");
+
+    if (option_id == nullptr || get_option_value == nullptr) {
+        spdlog::error("[Graphics] Failed to find ULTRAWIDE_UI_POS or getOptionValue(app.Option.ID)");
+        return;
+    }
+
+    m_mhwilds_ui_position.option_id = *option_id;
+    m_mhwilds_get_option_value_hook = std::make_unique<FunctionHook>(get_option_value, &mhwilds_get_option_value_hook);
+
+    if (!m_mhwilds_get_option_value_hook->create()) {
+        spdlog::error("[Graphics] Failed to hook app.savedata.cOptionParam.getOptionValue(app.Option.ID)");
+        return;
+    }
+
+    spdlog::info("[Graphics] Hooked app.savedata.cOptionParam.getOptionValue(app.Option.ID)");
 }
+
+// The game reads all of its options through this, constantly and from many threads. Don't lock for any other option.
+int32_t Graphics::mhwilds_get_option_value_hook(void* context, void* option_param, int32_t option_id) {
+    auto& graphics = Graphics::get();
+    const auto original = graphics->m_mhwilds_get_option_value_hook->get_original<decltype(mhwilds_get_option_value_hook)>();
+    const auto value = original(context, option_param, option_id);
+
+    auto& ui_position = graphics->m_mhwilds_ui_position;
+
+    if (option_id != ui_position.option_id) {
+        return value;
+    }
+
+    std::scoped_lock _{ui_position.mtx};
+
+    // Allow user to change value from within game menu
+    if (ui_position.last_game_value.has_value() && value != *ui_position.last_game_value) {
+        graphics->set_mhwilds_ultrawide_correction_value((uint32_t)value);
+    }
+
+    ui_position.last_game_value = value;
+
+    return (int32_t)graphics->get_mhwilds_ultrawide_correction_value();
+}
+#endif
 
 void Graphics::on_config_load(const utility::Config& cfg) {
     for (IModValue& option : m_options) {
@@ -238,6 +200,12 @@ void Graphics::on_frame() {
     if (m_disable_gui_key->is_key_down_once()) {
         m_disable_gui->toggle();
     }
+
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+    if (sdk::GameIdentity::get().is_mhwilds() && m_ultrawide_fix->value()) {
+        setup_mhwilds_ui_position_hook();
+    }
+#endif
 
     if (sdk::GameIdentity::get().tdb_ver() >= 69) {
         if (m_ray_tracing_tweaks->value()) {

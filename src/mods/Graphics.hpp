@@ -60,6 +60,11 @@ private:
     void do_ultrawide_fov_restore(bool force = false);
     void set_ultrawide_fov(bool enable);
 
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+    void setup_mhwilds_ui_position_hook();
+    static int32_t mhwilds_get_option_value_hook(void* context, void* option_param, int32_t option_id);
+#endif
+
 #if defined(REFRAMEWORK_UNIVERSAL) || TDB_VER >= 69
     void setup_path_trace_hook();
     void setup_shader_interception_hook();
@@ -172,6 +177,17 @@ private:
 
     bool m_within_rt_draw{ false };
     bool m_cloning_dispatch{false};
+#endif
+
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+    std::unique_ptr<FunctionHook> m_mhwilds_get_option_value_hook{};
+    bool m_attempted_mhwilds_ui_position_hook{ false };
+
+    struct {
+        std::mutex mtx{};
+        int32_t option_id{};
+        std::optional<int32_t> last_game_value{};
+    } m_mhwilds_ui_position{};
 #endif
 
     std::recursive_mutex m_fov_mutex{};
