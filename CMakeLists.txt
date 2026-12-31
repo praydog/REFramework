@@ -1587,6 +1587,8 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"src/mods/PluginLoader.hpp"
 		"src/mods/REFrameworkConfig.cpp"
 		"src/mods/REFrameworkConfig.hpp"
+		"src/mods/SF6DisplayFix.cpp"
+		"src/mods/SF6DisplayFix.hpp"
 		"src/mods/Scene.cpp"
 		"src/mods/Scene.hpp"
 		"src/mods/ScriptRunner.cpp"
