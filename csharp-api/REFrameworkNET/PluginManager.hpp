@@ -64,6 +64,7 @@ internal:
     static System::Collections::Generic::List<System::IO::FileSystemWatcher^>^ s_symlink_watchers{gcnew System::Collections::Generic::List<System::IO::FileSystemWatcher^>()};
     static bool s_wants_reload{false};
     static bool s_wants_reload_automatic{false};
+    static bool s_wants_unload{false};
 
     static void SetupFileWatcher();
     static void SetupIndividualFileWatcher(System::String^ p); // individual symlinks
@@ -85,7 +86,9 @@ internal:
             Unload();
         }
 
+        void Unsubscribe();
         void InvokePluginExitPoints();
+        void UnloadLoadContext();
         void Unload();
         bool SynchronousUnload();
 
@@ -113,6 +116,7 @@ internal:
 
     static System::Collections::Generic::List<PluginState^>^ s_plugin_states{gcnew System::Collections::Generic::List<PluginState^>()};
     static System::Collections::Generic::List<PluginState^>^ s_plugin_states_to_remove{gcnew System::Collections::Generic::List<PluginState^>()};
+    static System::Collections::Generic::List<PluginState^>^ s_plugin_states_to_unload{gcnew System::Collections::Generic::List<PluginState^>()};
     static bool s_auto_reload_plugins{true};
 
     // Persisted in REFramework.NET.settings.json, read before the console is allocated at startup

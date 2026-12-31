@@ -576,6 +576,13 @@ namespace REFrameworkNET {
         if (should_reload) {
             s_wants_reload = false;
             s_wants_reload_automatic = false;
+            s_wants_unload = false;
+            System::Threading::Monitor::Enter(s_plugin_states_to_unload);
+            try {
+                s_plugin_states_to_unload->Clear();
+            } finally {
+                System::Threading::Monitor::Exit(s_plugin_states_to_unload);
+            }
 
             PluginManager::UnloadPlugins();
 
@@ -596,6 +603,38 @@ namespace REFrameworkNET {
             }
 
             PluginManager::LoadPlugins_FromDLLs(0, s_dependencies);
+        } else if (s_wants_unload) {
+            s_wants_unload = false;
+            System::Threading::Monitor::Enter(s_plugin_states_to_unload);
+            try {
+                s_plugin_states_to_unload->Clear();
+            } finally {
+                System::Threading::Monitor::Exit(s_plugin_states_to_unload);
+            }
+
+            PluginManager::UnloadPlugins();
+        } else {
+            array<PluginState^>^ statesToUnload = nullptr;
+            System::Threading::Monitor::Enter(s_plugin_states_to_unload);
+            try {
+                if (s_plugin_states_to_unload->Count > 0) {
+                    statesToUnload = s_plugin_states_to_unload->ToArray();
+                    s_plugin_states_to_unload->Clear();
+                }
+            } finally {
+                System::Threading::Monitor::Exit(s_plugin_states_to_unload);
+            }
+
+            if (statesToUnload != nullptr) {
+                for each (PluginState^ state in statesToUnload) {
+                    if (state->SynchronousUnload()) {
+                        REFrameworkNET::API::LogInfo("Successfully unloaded " + state->script_path);
+                        s_plugin_states->Remove(state);
+                    } else {
+                        REFrameworkNET::API::LogError("Failed to unload " + state->script_path);
+                    }
+                }
+            }
         }
 
         SetupFileWatcher();
@@ -765,62 +804,90 @@ namespace REFrameworkNET {
     void PluginManager::UnloadPlugins() {
         if (PluginManager::s_plugin_states == nullptr || PluginManager::s_plugin_states->Count == 0) {
             REFrameworkNET::API::LogInfo("No plugins to unload");
-			return;
-		}
+            return;
+        }
 
         REFrameworkNET::API::LogInfo("Unloading dynamic assemblies...");
 
-        //for each (System::Reflection::Assembly ^ assem in PluginManager::s_dynamic_assemblies) {
+        // Phase 1: Unsubscribe all callbacks and method hooks before invoking any exit points
         for each (PluginState^ state in PluginManager::s_plugin_states) {
             try {
-                auto assem = state->assembly;
-                if (assem == nullptr) {
+                state->Unsubscribe();
+            } catch (System::Exception^ e) {
+                REFrameworkNET::API::LogError("Failed to unsubscribe plugin " + state->script_path + ": " + e->Message);
+            } catch (const std::exception& e) {
+                REFrameworkNET::API::LogError("Failed to unsubscribe plugin " + state->script_path + ": " + gcnew System::String(e.what()));
+            } catch (...) {
+                REFrameworkNET::API::LogError("Unknown exception caught while unsubscribing plugin " + state->script_path);
+            }
+        }
+
+        // Phase 2: Invoke PluginExitPoint across all plugins while ManagedObject caches remain valid
+        for each (PluginState^ state in PluginManager::s_plugin_states) {
+            try {
+                if (state->assembly == nullptr) {
                     continue;
                 }
 
                 REFrameworkNET::API::LogInfo("Attempting to initiate first phase unload of " + state->script_path);
-
-                state->Unload();
+                state->InvokePluginExitPoints();
+            } catch (System::Exception^ e) {
+                REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint for " + state->script_path + ": " + e->Message);
+            } catch (const std::exception& e) {
+                REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint for " + state->script_path + ": " + gcnew System::String(e.what()));
+            } catch (...) {
+                REFrameworkNET::API::LogError("Unknown exception caught while invoking PluginExitPoint for " + state->script_path);
             }
-            catch (System::Exception^ e) {
-				REFrameworkNET::API::LogError("Failed to unload plugin: " + e->Message);
-            }
-            catch (const std::exception& e) {
-				REFrameworkNET::API::LogError("Failed to unload plugin: " + gcnew System::String(e.what()));
-            }
-            catch (...) {
-				REFrameworkNET::API::LogError("Unknown exception caught while unloading plugin");
-			}
-		}
+        }
 
-        System::GC::Collect();
-        System::GC::WaitForPendingFinalizers();
-        System::Threading::Thread::Sleep(10);
-
+        // Phase 3: Clean shared ManagedObject caches once and unload every PluginLoadContext
         bool all_collected_final = false;
+        ManagedObject::ShuttingDown = true;
 
-        // And now, on the third pass, we wait for the load contexts to be collected (to a reasonable extent)
-        for (int i = 0; i < 10; i++) {
-            bool all_collected = true;
+        try {
+            ManagedObject::CleanupKnownCaches();
 
-            // If any of the load contexts are still alive, we wait a bit and try again
             for each (PluginState^ state in PluginManager::s_plugin_states) {
-                if (state->IsAlive()) {
-                    System::GC::Collect();
-                    System::GC::WaitForPendingFinalizers();
-                    System::Threading::Thread::Sleep(10);
-                    all_collected = false;
-                    break;
-                } else {
-                    REFrameworkNET::API::LogInfo("Successfully unloaded " + state->script_path);
+                try {
+                    state->UnloadLoadContext();
+                } catch (System::Exception^ e) {
+                    REFrameworkNET::API::LogError("Failed to unload load context for " + state->script_path + ": " + e->Message);
+                } catch (const std::exception& e) {
+                    REFrameworkNET::API::LogError("Failed to unload load context for " + state->script_path + ": " + gcnew System::String(e.what()));
+                } catch (...) {
+                    REFrameworkNET::API::LogError("Unknown exception caught while unloading load context for " + state->script_path);
                 }
             }
 
-            // If we've gone through all the load contexts and none are alive, we're done
-            if (all_collected) {
-                all_collected_final = true;
-                break;
+            System::GC::Collect();
+            System::GC::WaitForPendingFinalizers();
+            System::Threading::Thread::Sleep(10);
+
+            // Wait for the load contexts to be collected (to a reasonable extent)
+            for (int i = 0; i < 10; i++) {
+                bool all_collected = true;
+
+                // If any of the load contexts are still alive, we wait a bit and try again
+                for each (PluginState^ state in PluginManager::s_plugin_states) {
+                    if (state->IsAlive()) {
+                        System::GC::Collect();
+                        System::GC::WaitForPendingFinalizers();
+                        System::Threading::Thread::Sleep(10);
+                        all_collected = false;
+                        break;
+                    } else {
+                        REFrameworkNET::API::LogInfo("Successfully unloaded " + state->script_path);
+                    }
+                }
+
+                // If we've gone through all the load contexts and none are alive, we're done
+                if (all_collected) {
+                    all_collected_final = true;
+                    break;
+                }
             }
+        } finally {
+            ManagedObject::ShuttingDown = false;
         }
 
         if (!all_collected_final) {
@@ -865,7 +932,7 @@ namespace REFrameworkNET {
             Hexa::NET::ImGui::ImGui::SameLine();
 
             if (Hexa::NET::ImGui::ImGui::Button("Unload Scripts")) {
-                PluginManager::UnloadPlugins();
+                s_wants_unload = true;
             }
 
             Hexa::NET::ImGui::ImGui::Checkbox("Auto Reload", s_auto_reload_plugins);
@@ -927,6 +994,13 @@ namespace REFrameworkNET {
         Hexa::NET::ImGui::ImGui::PopID();
     }
 
+    void PluginManager::PluginState::Unsubscribe() {
+        if (assembly != nullptr) {
+            REFrameworkNET::Callbacks::Impl::UnsubscribeAssembly(assembly);
+            REFrameworkNET::MethodHook::UnsubscribeAssembly(assembly);
+        }
+    }
+
     void PluginManager::PluginState::InvokePluginExitPoints() {
         if (assembly == nullptr) {
             return;
@@ -947,32 +1021,39 @@ namespace REFrameworkNET {
         }
     }
 
-    void PluginManager::PluginState::Unload() {
+    void PluginManager::PluginState::UnloadLoadContext() {
         if (load_context != nullptr) {
-        try {
-            InvokePluginExitPoints();
-        } catch (System::Exception ^ e) {
-            REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint for " + script_path + ": " + e->Message);
-        } catch (const std::exception& e) {
-            REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint for " + script_path + ": " + gcnew System::String(e.what()));
-        } catch (...) {
-            REFrameworkNET::API::LogError("Unknown exception caught while invoking PluginExitPoint for " + script_path);
-        }
-
-            ManagedObject::ShuttingDown = true;
-            ManagedObject::CleanupKnownCaches();
-
-            REFrameworkNET::Callbacks::Impl::UnsubscribeAssembly(assembly);
-            REFrameworkNET::MethodHook::UnsubscribeAssembly(assembly);
-
             load_context->Unload();
             load_context = nullptr;
             assembly = nullptr;
+        }
+    }
 
-            System::GC::Collect();
-            System::GC::WaitForPendingFinalizers();
+    void PluginManager::PluginState::Unload() {
+        if (load_context != nullptr) {
+            Unsubscribe();
 
-            ManagedObject::ShuttingDown = false;
+            try {
+                InvokePluginExitPoints();
+            } catch (System::Exception ^ e) {
+                REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint for " + script_path + ": " + e->Message);
+            } catch (const std::exception& e) {
+                REFrameworkNET::API::LogError("Failed to invoke PluginExitPoint for " + script_path + ": " + gcnew System::String(e.what()));
+            } catch (...) {
+                REFrameworkNET::API::LogError("Unknown exception caught while invoking PluginExitPoint for " + script_path);
+            }
+
+            ManagedObject::ShuttingDown = true;
+
+            try {
+                ManagedObject::CleanupKnownCaches();
+                UnloadLoadContext();
+
+                System::GC::Collect();
+                System::GC::WaitForPendingFinalizers();
+            } finally {
+                ManagedObject::ShuttingDown = false;
+            }
         }
     }
 
@@ -995,13 +1076,13 @@ namespace REFrameworkNET {
     void PluginManager::PluginState::DisplayOptions() {
         if (Hexa::NET::ImGui::ImGui::TreeNode(System::IO::Path::GetFileName(script_path))) {
             if (Hexa::NET::ImGui::ImGui::Button("Unload")) {
-                if (SynchronousUnload()) {
-                    REFrameworkNET::API::LogInfo("Successfully unloaded " + script_path);
-                    // Remove this state from the list
-                    //PluginManager::s_plugin_states->Remove(this);
-                    s_plugin_states_to_remove->Add(this);
-                } else {
-                    REFrameworkNET::API::LogError("Failed to unload " + script_path);
+                System::Threading::Monitor::Enter(s_plugin_states_to_unload);
+                try {
+                    if (!s_plugin_states_to_unload->Contains(this)) {
+                        s_plugin_states_to_unload->Add(this);
+                    }
+                } finally {
+                    System::Threading::Monitor::Exit(s_plugin_states_to_unload);
                 }
             }
 
