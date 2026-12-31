@@ -1,6 +1,7 @@
 #include <utility/Module.hpp>
 #include <utility/Scan.hpp>
 
+#include <reframework/API.hpp>
 #include <sdk/GameIdentity.hpp>
 #include <sdk/SceneManager.hpp>
 #include <sdk/MurmurHash.hpp>
@@ -239,6 +240,12 @@ void Graphics::on_frame() {
         m_disable_gui->toggle();
     }
 
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+    if (sdk::GameIdentity::get().is_mhwilds() && m_mhwilds_fix_resolution_reset->value()) {
+        fix_mhwilds_resolution_reset();
+    }
+#endif
+
     if (sdk::GameIdentity::get().tdb_ver() >= 69) {
         if (m_ray_tracing_tweaks->value()) {
             setup_path_trace_hook();
@@ -250,6 +257,120 @@ void Graphics::on_frame() {
         }
     }
 }
+
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+// The game keeps one resolution for all displays. After playing on a display with another list of resolutions, loading the
+// save data can drop it to the lowest one of the current display.
+void Graphics::fix_mhwilds_resolution_reset() {
+    using State = MHWildsResolutionState;
+    auto& res = m_mhwilds_resolution;
+
+    if (res.state == State::DONE) {
+        return;
+    }
+
+    static const auto borderless = sdk::get_enum_value<int32_t>("via.render.WindowMode", "Borderless");
+    static const auto option_id = sdk::get_enum_value<int32_t>("app.Option.ID", "RESOLUTION_SETTING");
+    static const auto get_window_mode = sdk::find_method_definition("via.render.Renderer", "get_WindowMode");
+    static const auto get_resolution = sdk::find_method_definition("via.render.Renderer", "get_NormalWindowResolution");
+    static const auto get_option = sdk::find_method_definition("app.GUIManager", "get_Option");
+    static const auto is_save_data_loaded = sdk::find_method_definition("app.cGUISystemModuleOption", "get_SaveDataLoaded");
+    static const auto get_resolutions =
+        sdk::find_method_definition("app.cGUISystemModuleOption", "getResolutions(via.render.WindowMode)");
+    static const auto set_resolution =
+        sdk::find_method_definition("app.cGUISystemModuleOption", "setResolution(via.render.WindowMode, via.Size)");
+    static const auto update_option_value =
+        sdk::find_method_definition("app.cGUISystemModuleOption", "convertDisplaySettingToOptionValue(app.Option.ID)");
+
+    if (get_window_mode == nullptr || get_resolution == nullptr || get_option == nullptr || is_save_data_loaded == nullptr ||
+        get_resolutions == nullptr || set_resolution == nullptr || update_option_value == nullptr)
+    {
+        spdlog::error("[Graphics] Failed to find the methods for the resolution reset fix");
+        res.state = State::DONE;
+        return;
+    }
+
+    const auto context = sdk::get_thread_context();
+    const auto gui_manager = sdk::get_managed_singleton<::REManagedObject>("app.GUIManager");
+    const auto option = gui_manager != nullptr ? get_option->call<::REManagedObject*>(context, gui_manager) : nullptr;
+
+    if (option == nullptr) {
+        return;
+    }
+
+    // via.vec2 and via.Size are both two floats
+    const auto current = *(Vector2f*)get_resolution->invoke(nullptr).bytes.data();
+
+    if (!is_save_data_loaded->call<bool>(context, option)) {
+        // Only the first one, the reset could come before the save data is marked as loaded
+        if (!res.initial) {
+            res.initial = current;
+        }
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+
+    if (!res.deadline) {
+        res.deadline = now + std::chrono::seconds(5);
+    }
+
+    // Later changes are the user's. Without an initial resolution the fix was enabled mid-game.
+    if (now > *res.deadline || !res.initial || get_window_mode->call<int32_t>(context) != borderless) {
+        res.state = State::DONE;
+        return;
+    }
+
+    if (res.state == State::WAITING_FOR_RESTORE) {
+        // The options menu keeps its own value, which would still show the lowest resolution
+        if (current == res.target) {
+            update_option_value->call<void>(context, option, option_id);
+            res.state = State::DONE;
+        }
+        return;
+    }
+
+    if (current == *res.initial) {
+        return;
+    }
+
+    const auto list = get_resolutions->call<::REManagedObject*>(context, option, borderless);
+    const auto count = list != nullptr ? sdk::call_object_func_easy<int32_t>(list, "get_Count") : 0;
+
+    if (count <= 0) {
+        return; // Not filled in yet
+    }
+
+    const auto area = [](const Vector2f& size) { return size.x * size.y; };
+    bool is_lowest = true;
+    bool is_initial_available = false;
+
+    for (int32_t i = 0; i < count; ++i) {
+        const auto available = *(Vector2f*)sdk::invoke_object_func(list, "get_Item", {(void*)(uintptr_t)i}).bytes.data();
+
+        is_lowest = is_lowest && area(available) >= area(current);
+        is_initial_available = is_initial_available || available == *res.initial;
+
+        if (area(available) > area(res.target)) {
+            res.target = available;
+        }
+    }
+
+    if (is_initial_available) {
+        res.target = *res.initial;
+    }
+
+    if (!is_lowest || current == res.target) {
+        res.state = State::DONE;
+        return;
+    }
+
+    spdlog::info("[Graphics] Resolution was reset from {}x{} to {}x{}, changing it to {}x{}", res.initial->x, res.initial->y,
+        current.x, current.y, res.target.x, res.target.y);
+    set_resolution->invoke(option, (void*)(uintptr_t)borderless, (void*)&res.target);
+    res.state = State::WAITING_FOR_RESTORE;
+}
+#endif
 
 void Graphics::on_draw_ui() {
     ImGui::SetNextItemOpen(false, ImGuiCond_::ImGuiCond_FirstUseEver);
@@ -298,6 +419,17 @@ void Graphics::on_draw_ui() {
         }
 
         m_force_render_res_to_window->draw("Force Render Resolution to Window Size");
+
+#if defined(REFRAMEWORK_UNIVERSAL) || defined(MHWILDS)
+        if (sdk::GameIdentity::get().is_mhwilds()) {
+            m_mhwilds_fix_resolution_reset->draw("Fix Resolution Reset After Changing Displays");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Borderless mode only. If the game drops to the lowest resolution while loading the save data,\n"
+                                  "restores the previous one, or the highest one if this display doesn't have it.\n"
+                                  "Applies on the next launch.");
+            }
+        }
+#endif
 
         ImGui::TreePop();
     }
