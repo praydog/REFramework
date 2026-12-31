@@ -1,9 +1,10 @@
 -- rftest regression suite: tests for the Lua bugs fixed in the 2026-11 bug hunt (some bugs have several).
 -- Game-agnostic: uses only System.*, via.* types and REFramework APIs. The tests fail on a build without the
--- corresponding fix and pass with it, except five controls ("relative paths still work", "integer address to an out
+-- corresponding fix and pass with it, except six controls ("relative paths still work", "integer address to an out
 -- System.Single / System.Double parameter", "a wrapper that calls add_ref() again after release() releases that
 -- reference when collected", "REField:get_data(nil) on a non-literal static System.String field reads the String",
--- "REManagedObject read_dword(0xE) on a String reads across the header's end") that pass on both. See
+-- "REManagedObject read_dword(0xE) on a String reads across the header's end", "an access violation at a new
+-- instruction after repeated ones at another still logs its dump") that pass on both. See
 -- tests/README.md.
 --
 -- Needs from the runner (tests/run/Run-RFTests.ps1):
@@ -877,6 +878,168 @@ do
         H.eq(depth1, depth0, "local frame depth after the failed call (one higher: the cleanup left the faulted "
             .. "transition's depth; " .. detail .. ")")
         return detail
+    end)
+end
+
+-------------------------------------------------------------------------------------------------------------------
+-- An access violation inside a call (REMethodDefinition::invoke) reaches VMContext::ScopedTranslator::translator,
+-- which logs the registers and walks the stack with DbgHelp (a "RIP: <address>" line, then "Call stack:", ~150 log
+-- lines) and turns it into the script error "Invoke threw an exception". A script that retries a call faulting at the
+-- same instruction (a bad this or argument, every frame) wrote that dump on every retry (GitHub PR #1921: 281 dumps
+-- in #1884's log). The dump is written once per faulting instruction; every call still raises the same error. The
+-- faults: a System.Action whose method the test plugin points at one of its fault stubs (rftest_fault_at), each one
+-- instruction that reads through null in a page of the plugin's own, so the RIP is the stub's address and nothing
+-- else faults there. Counted: the lines of REFramework's log with "RIP: <stub address>", one per dump. Needs the
+-- plugin suite installed.
+-------------------------------------------------------------------------------------------------------------------
+do
+    local REPEATS = 20
+
+    -- Faults count times at fault stub index. Returns how many dumps the log gained for the stub's address, how many
+    -- calls raised the invoke's error, the first other outcome (nil if none) and the milliseconds the calls took.
+    local function fault_at(index, count)
+        H.truthy(rftest_fault_at, "rftest_fault_at (registered by tests/plugin's rftest_plugin.dll)")
+        local d = sdk.create_delegate("System.Action", 1)
+        d:add_ref()
+        d[0] = function() end
+        local ok, rip = rftest_fault_at(d:get_address(), index)
+        if not ok then
+            d:release()
+            H.truthy(false, "delegate method pointed at the plugin's fault stub " .. index .. " (" .. tostring(rip) .. ")")
+        end
+        local needle = string.format("RIP: %x", rip)
+        local before = rftest_log_lines(needle)
+        local raised, other = 0, nil
+        local t0 = os.clock()
+        for _ = 1, count do
+            local called, err = pcall(function() d:call("Invoke") end)
+            if not called and tostring(err):find("Invoke threw an exception", 1, true) then
+                raised = raised + 1
+            elseif other == nil then
+                other = called and "returned" or tostring(err)
+            end
+        end
+        local ms = (os.clock() - t0) * 1000
+        local after = rftest_log_lines(needle)
+        d:release()
+        H.truthy(before >= 0 and after >= 0, "REFramework's log readable")
+        return after - before, raised, other, ms, needle
+    end
+
+    S:frame_test("repeated access violations at one instruction in a call log one register and call stack dump", function()
+        local dumps, raised, other, ms, needle = fault_at(0, REPEATS)
+        H.eq(raised, REPEATS, "calls that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other) .. ")")
+        H.eq(dumps, 1, string.format("dumps (log lines \"%s\") for %d access violations there", needle, REPEATS))
+        return string.format("%d calls raised, 1 dump, %.1f ms for the %d calls", raised, ms, REPEATS)
+    end)
+
+    -- Control (passes on builds before the change on purpose): the first access violation at another instruction is
+    -- still dumped after one whose repeats were not.
+    S:frame_test("an access violation at a new instruction after repeated ones at another still logs its dump", function()
+        local repeated = fault_at(1, 3)
+        local dumps, raised, other, _, needle = fault_at(2, 1)
+        H.eq(raised, 1, "the call raised \"Invoke threw an exception\" (other outcome: " .. tostring(other) .. ")")
+        H.eq(dumps, 1, string.format("dumps (log lines \"%s\") for its access violation, after %d for 3 at another stub",
+            needle, repeated))
+        return string.format("1 dump at the new instruction; %d for the 3 repeats before it", repeated)
+    end)
+end
+
+-------------------------------------------------------------------------------------------------------------------
+-- The key of the dump history (GitHub PR #1921, second version): the translator dumps an access violation once per
+-- faulting RIP and caller, the caller being the return address one RtlVirtualUnwind step up from the RIP, and logs a
+-- line with that caller and the number of faults so far for each suppressed repeat. A bad this or argument faults
+-- inside the engine method, so every call of that method shares the RIP; each call path's stack is worth one dump.
+-- The faults: rftest_fault_code points a System.Action's method at a fault stub of the plugin's, or at a caller of the
+-- plugin's that calls the stub (`call <stub>`): the same faulting instruction from a second native caller. Each stub
+-- comes with unwind data (as compiled code, the engine's methods among it, has) or without (as code generated at run
+-- time often has). (The history across a script reset is the plugin_regression test "an access violation dumped
+-- before a script reset is dumped again when it recurs after the reset": only the first reset happens without the
+-- user, and only the plugin runs before it.) Needs the plugin suite installed.
+-------------------------------------------------------------------------------------------------------------------
+do
+    -- A one-method System.Action pointed at fault code slot (its stub or the stub's caller). Returns the delegate (with
+    -- a reference the caller releases) and the faulting instruction's address.
+    local function delegate_at(slot, with_unwind_data, from_caller)
+        H.truthy(rftest_fault_code, "rftest_fault_code (registered by tests/plugin's rftest_plugin.dll)")
+        local d = sdk.create_delegate("System.Action", 1)
+        d:add_ref()
+        d[0] = function() end
+        local ok, rip = rftest_fault_code(d:get_address(), slot, with_unwind_data, from_caller)
+        if not ok then
+            d:release()
+            H.truthy(false, "delegate method pointed at the plugin's fault code " .. slot .. " (" .. tostring(rip) .. ")")
+        end
+        return d, rip
+    end
+
+    -- Calls d's Invoke count times; returns how many calls raised the invoke's error and the first other outcome.
+    local function call_count(d, count)
+        local raised, other = 0, nil
+        for _ = 1, count do
+            local called, err = pcall(function() d:call("Invoke") end)
+            if not called and tostring(err):find("Invoke threw an exception", 1, true) then
+                raised = raised + 1
+            elseif other == nil then
+                other = called and "returned" or tostring(err)
+            end
+        end
+        return raised, other
+    end
+
+    -- 3 faults at the stub called directly (by the engine's System.Action.Invoke), then 3 at the same stub called by
+    -- the plugin's caller.
+    local function second_caller(slot, with_unwind_data)
+        local direct, rip = delegate_at(slot, with_unwind_data, false)
+        local through, rip2 = delegate_at(slot, with_unwind_data, true)
+        local needle = string.format("RIP: %x", rip)
+        local before = rftest_log_lines(needle)
+        local raised1, other1 = call_count(direct, 3)
+        local mid = rftest_log_lines(needle)
+        local raised2, other2 = call_count(through, 3)
+        local after = rftest_log_lines(needle)
+        direct:release()
+        through:release()
+        H.truthy(before >= 0 and after >= 0, "REFramework's log readable")
+        H.eq(rip2, rip, "the faulting instruction through the caller is the stub's")
+        H.eq(raised1, 3, "direct calls that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other1) .. ")")
+        H.eq(raised2, 3, "calls through the caller that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other2) .. ")")
+        H.eq(mid - before, 1, string.format("dumps (log lines \"%s\") for 3 faults called directly", needle))
+        H.eq(after - mid, 1, string.format("dumps (log lines \"%s\") for 3 faults at the same instruction from the second caller", needle))
+        return "1 dump for each caller"
+    end
+
+    S:frame_test("an access violation at one instruction reached from a second caller logs that caller's dump", function()
+        return second_caller(0, true)
+    end)
+
+    S:frame_test("an access violation at one instruction without unwind data reached from a second caller logs that caller's dump", function()
+        return second_caller(0, false)
+    end)
+
+    S:frame_test("the line for a suppressed repeat names the caller and counts the faults at the instruction and caller", function()
+        H.truthy(rftest_log_find, "rftest_log_find (registered by tests/plugin's rftest_plugin.dll)")
+        local d, rip = delegate_at(1, true, false)
+        local needle = string.format("Access violation at RIP %x (", rip)
+        local before = rftest_log_find(needle)
+        local raised, other = call_count(d, 20)
+        local lines = rftest_log_find(needle)
+        d:release()
+        H.truthy(before ~= nil and lines ~= nil, "REFramework's log readable")
+        H.eq(raised, 20, "calls that raised \"Invoke threw an exception\" (other outcome: " .. tostring(other) .. ")")
+        H.eq(#lines - #before, 19, string.format("suppressed-repeat lines (\"%s\") for 20 faults", needle))
+        local caller
+        for i = #before + 1, #lines do
+            local n = i - #before + 1
+            H.truthy(lines[i]:find(string.format("repeat %d;", n), 1, true),
+                string.format("suppressed repeat %d of 19 says \"repeat %d;\": %s", n - 1, n, lines[i]))
+            local c = lines[i]:match("%(caller (%x+),")
+            H.truthy(c ~= nil, "suppressed repeat " .. (n - 1) .. " names a caller: " .. lines[i])
+            caller = caller or c
+            H.eq(c, caller, "the caller in suppressed repeat " .. (n - 1))
+        end
+        H.ne(caller, "0", "the caller of a stub with unwind data")
+        return string.format("19 lines, repeats 2 to 20, caller %s", caller)
     end)
 end
 
