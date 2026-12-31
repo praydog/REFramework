@@ -124,6 +124,7 @@ protected:
     bool m_ignore_next_present{false};
 
     std::unique_ptr<PointerHook> m_present_hook{};
+    std::unique_ptr<PointerHook> m_present1_hook{};
     std::unique_ptr<VtableHook> m_swapchain_hook{};
 
     struct Streamline {
@@ -140,17 +141,28 @@ protected:
     static inline std::unique_ptr<PointerHook> s_create_swapchain_hook{};
     static inline void** s_factory_vtable{ nullptr };
     static inline void** s_swapchain_vtable{ nullptr };
-    // The Present the phase 1 hook replaced in the shared vtable. Static so a Present for another window can call it
+    // The Present / Present1 the phase 1 hook replaced in the shared vtable. Static so a Present for another window can call it
     // without the hook lock.
     static inline void* s_original_present{ nullptr };
+    static inline void* s_original_present1{ nullptr };
     
     OnPresentFn m_on_present{ nullptr };
     OnPresentFn m_on_post_present{ nullptr };
     OnResizeBuffersFn m_on_resize_buffers{ nullptr };
     OnResizeTargetFn m_on_resize_target{ nullptr };
     //OnCreateSwapChainFn m_on_create_swap_chain{ nullptr };
-    
+
+    enum class PresentKind : uint8_t {
+        None,
+        Present,
+        Present1,
+    };
+
+    static inline thread_local PresentKind s_active_present_kind{ PresentKind::None };
+
+    static HRESULT present_impl(IDXGISwapChain3* swap_chain, uint64_t sync_interval, uint64_t flags, void* r9, PresentKind kind);
     static HRESULT WINAPI present(IDXGISwapChain3* swap_chain, uint64_t sync_interval, uint64_t flags, void* r9);
+    static HRESULT WINAPI present1(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS* present_parameters);
     static HRESULT WINAPI resize_buffers(IDXGISwapChain3* swap_chain, UINT buffer_count, UINT width, UINT height, DXGI_FORMAT new_format, UINT swap_chain_flags);
     static HRESULT WINAPI resize_target(IDXGISwapChain3* swap_chain, const DXGI_MODE_DESC* new_target_parameters);
     static HRESULT WINAPI create_swapchain(IDXGIFactory4* factory, IUnknown* device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* p_fullscreen_desc, IDXGIOutput* p_restrict_to_output, IDXGISwapChain** swap_chain);
