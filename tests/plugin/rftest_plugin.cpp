@@ -3231,6 +3231,186 @@ DWORD WINAPI managed_frame_thread(LPVOID) {
     return 0;
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: SDK VM allocation helpers (RETypeDefinition::create_instance_full, VM::create_managed_array)
+// guard VM calls with call_safe / safe_wrap so VM exceptions return null, clear the thread context's pending
+// exception, and restore temporary vm_obj_type overrides without leaving poisoned context state.
+// ----------------------------------------------------------------------------------------------------------------
+void regression_vm_alloc_tests() {
+    auto& S = g_regression;
+    const auto& api = API::get();
+    const auto tdb = api->tdb();
+    const auto ctx = api->get_vm_context();
+
+    constexpr auto TEST_ABSTRACT = "create_instance(0) on an abstract type returns null without leaving a pending VM exception";
+    constexpr auto TEST_PENDING_RUNTIME_TYPE = "get_runtime_type with a pending VM exception returns null, clears the exception, and does not poison the cache";
+    constexpr auto TEST_PENDING_INSTANCE = "create_instance(0) with a pending VM exception returns null and clears the exception";
+    constexpr auto TEST_PENDING_SIMPLIFY = "create_instance(SIMPLIFY) with a pending VM exception returns null, clears the exception, and restores vm_obj_type";
+    constexpr auto TEST_PENDING_ARRAY = "create_managed_array with a pending VM exception returns null and clears the exception";
+    constexpr auto TEST_ABSTRACT_LATER = "create_instance(0) on an abstract type leaves nothing that makes the SDK's next type lookup wrong (System.SByte is primitive)";
+
+    if (ctx == nullptr || tdb == nullptr) {
+        for (const auto name : {TEST_ABSTRACT, TEST_ABSTRACT_LATER, TEST_PENDING_RUNTIME_TYPE, TEST_PENDING_INSTANCE, TEST_PENDING_SIMPLIFY, TEST_PENDING_ARRAY}) {
+            S.record(name, false, fmt("ctx %p tdb %p", (void*)ctx, (void*)tdb));
+        }
+        return;
+    }
+
+    uintptr_t exc_obj{};
+    const bool has_exc_slot = copy_guarded((uintptr_t)ctx + CONTEXT_EXCEPTION_OBJECT, &exc_obj, sizeof(exc_obj)) &&
+        exc_obj != 0 && is_readable(exc_obj + EXCEPTION_OBJECT_PENDING, sizeof(uintptr_t));
+
+    auto clear_pending_if_set = [&]() {
+        if (!has_exc_slot) return;
+        uintptr_t cur{};
+        if (copy_guarded(exc_obj + EXCEPTION_OBJECT_PENDING, &cur, sizeof(cur)) && cur != 0) {
+            const uintptr_t none{};
+            write_guarded(exc_obj + EXCEPTION_OBJECT_PENDING, &none, sizeof(none));
+        }
+    };
+
+    {
+        const auto array_t = tdb->find_type("System.Array");
+        const auto math_t = tdb->find_type("System.Math");
+        const auto max_m = math_t != nullptr ? math_t->find_method("Max(System.Int32, System.Int32)") : nullptr;
+        if (array_t == nullptr || max_m == nullptr) {
+            S.record(TEST_ABSTRACT, false, fmt("System.Array %p, System.Math.Max %p", (void*)array_t, (void*)max_m));
+        } else {
+            const bool exc_before = ctx->has_exception();
+            const auto obj = array_t->create_instance(REFRAMEWORK_CREATE_INSTANCE_FLAGS_NONE);
+            const bool has_exc = ctx->has_exception();
+            std::vector<void*> max_args{(void*)(uintptr_t)3, (void*)(uintptr_t)7};
+            const auto ret = max_m->invoke(nullptr, max_args);
+            const bool exc_after_max = ctx->has_exception();
+            if (has_exc || exc_after_max) {
+                clear_pending_if_set();
+            }
+            const bool ok = !exc_before && obj == nullptr && !has_exc && !ret.exception_thrown && ret.dword == 7;
+            S.record(TEST_ABSTRACT, ok, fmt("exc_before=%d obj=%p has_exc=%d next Max(3,7)=(thrown=%d, dword=%u, exc_after=%d)",
+                exc_before, (void*)obj, has_exc, ret.exception_thrown, ret.dword, exc_after_max));
+        }
+    }
+
+    // What the pending exception does to the SDK's next lookup: a type's primitive flag is asked of the managed runtime
+    // once and cached for good. Asked while master's create_instance had left System.MemberAccessException pending, the
+    // answer came back false. System.SByte: a primitive the SDK is unlikely to have asked about before the plugin starts.
+    // Side effect on unfixed builds: System.Int32 (asked by the Max(3, 7) invoke above) and System.SByte stay
+    // non-primitive for the rest of the run; in PRAGMATA the api suite's "arr[i] = a primitive ValueType or box" test
+    // then fails for their rows (box pointers stored instead of the boxed values).
+    {
+        const auto array_t = tdb->find_type("System.Array");
+        const auto sbyte_t = tdb->find_type("System.SByte");
+        if (array_t == nullptr || sbyte_t == nullptr) {
+            S.record(TEST_ABSTRACT_LATER, false, fmt("System.Array %p, System.SByte %p", (void*)array_t, (void*)sbyte_t));
+        } else {
+            const auto obj = array_t->create_instance(REFRAMEWORK_CREATE_INSTANCE_FLAGS_NONE);
+            const bool has_exc = ctx->has_exception();
+            const bool primitive = sbyte_t->is_primitive();
+            clear_pending_if_set();
+            S.record(TEST_ABSTRACT_LATER, obj == nullptr && primitive, fmt("create_instance(0) System.Array %p (exception pending after it: %d); "
+                "then System.SByte is_primitive %d (System.Int32: %d)", (void*)obj, has_exc, primitive, tdb->find_type("System.Int32")->is_primitive()));
+        }
+    }
+
+    const auto exception_t = tdb->find_type("System.Exception");
+    const auto object_t = tdb->find_type("System.Object");
+    const auto int32_t = tdb->find_type("System.Int32");
+    if (!has_exc_slot || exception_t == nullptr || object_t == nullptr || int32_t == nullptr) {
+        const auto why = fmt("has_exc_slot=%d exc_obj=%p System.Exception=%p System.Object=%p System.Int32=%p",
+            has_exc_slot, (void*)exc_obj, (void*)exception_t, (void*)object_t, (void*)int32_t);
+        for (const auto name : {TEST_PENDING_RUNTIME_TYPE, TEST_PENDING_INSTANCE, TEST_PENDING_SIMPLIFY, TEST_PENDING_ARRAY}) {
+            S.record(name, false, why);
+        }
+        return;
+    }
+
+    const auto exception = exception_t->create_instance();
+    const auto ctor = exception_t->find_method(".ctor(System.String)");
+    const auto message = api->create_managed_string(L"rftest: pending exception for vm alloc test");
+    if (exception == nullptr || ctor == nullptr || message == nullptr ||
+        ctor->invoke(exception, std::vector<void*>{message}).exception_thrown) {
+        const auto why = fmt("System.Exception %p, .ctor(System.String) %p, message %p, or .ctor threw",
+            (void*)exception, (void*)ctor, (void*)message);
+        for (const auto name : {TEST_PENDING_RUNTIME_TYPE, TEST_PENDING_INSTANCE, TEST_PENDING_SIMPLIFY, TEST_PENDING_ARRAY}) {
+            S.record(name, false, why);
+        }
+        return;
+    }
+    exception->add_ref();
+
+    // The state master's create_instance of an abstract type leaves behind (TEST_ABSTRACT above: a pending
+    // System.MemberAccessException). The fixed calls no longer leave one, so the tests put an exception there themselves.
+    auto arm_pending = [&]() -> bool {
+        uintptr_t cur{1};
+        if (!copy_guarded(exc_obj + EXCEPTION_OBJECT_PENDING, &cur, sizeof(cur)) || cur != 0) {
+            return false;
+        }
+        const auto target = (uintptr_t)(REFrameworkManagedObjectHandle)(*exception);
+        return write_guarded(exc_obj + EXCEPTION_OBJECT_PENDING, &target, sizeof(target)) && ctx->has_exception();
+    };
+
+    // A C++ exception must not leave REFramework through the plugin API: here it would end this plugin's
+    // initialization (PluginLoader skips the plugin, and every later result with it). Caught, it is a FAIL.
+    auto no_throw = [](std::string& threw, auto&& fn) -> API::ManagedObject* {
+        try {
+            return fn();
+        } catch (const std::exception& e) {
+            threw = std::string{"std::exception: "} + e.what();
+        } catch (...) {
+            threw = "a C++ exception that is not a std::exception";
+        }
+        return nullptr;
+    };
+
+    {
+        std::string threw{};
+        const bool armed = arm_pending();
+        const auto rt_err = no_throw(threw, [&] { return object_t->get_runtime_type(); });
+        const bool has_exc = ctx->has_exception();
+        clear_pending_if_set();
+        const auto rt_ok = no_throw(threw, [&] { return object_t->get_runtime_type(); });
+        const bool has_exc_after = ctx->has_exception();
+        const bool ok = armed && threw.empty() && rt_err == nullptr && !has_exc && rt_ok != nullptr && !has_exc_after;
+        S.record(TEST_PENDING_RUNTIME_TYPE, ok, fmt("armed=%d C++ exception thrown: %s rt_err=%p has_exc=%d rt_ok=%p has_exc_after=%d",
+            armed, threw.empty() ? "none" : threw.c_str(), (void*)rt_err, has_exc, (void*)rt_ok, has_exc_after));
+    }
+
+    {
+        std::string threw{};
+        const bool armed = arm_pending();
+        const auto obj = no_throw(threw, [&] { return object_t->create_instance(REFRAMEWORK_CREATE_INSTANCE_FLAGS_NONE); });
+        const bool has_exc = ctx->has_exception();
+        clear_pending_if_set();
+        const bool ok = armed && threw.empty() && obj == nullptr && !has_exc;
+        S.record(TEST_PENDING_INSTANCE, ok, fmt("armed=%d C++ exception thrown: %s obj=%p has_exc=%d", armed, threw.empty() ? "none" : threw.c_str(), (void*)obj, has_exc));
+    }
+
+    {
+        std::string threw{};
+        const auto orig_vm_type = object_t->get_vm_obj_type();
+        const bool armed = arm_pending();
+        const auto obj = no_throw(threw, [&] { return object_t->create_instance(REFRAMEWORK_CREATE_INSTANCE_FLAGS_SIMPLIFY); });
+        const bool has_exc = ctx->has_exception();
+        const auto after_vm_type = object_t->get_vm_obj_type();
+        clear_pending_if_set();
+        const bool ok = armed && threw.empty() && obj == nullptr && !has_exc && after_vm_type == orig_vm_type;
+        S.record(TEST_PENDING_SIMPLIFY, ok, fmt("armed=%d C++ exception thrown: %s obj=%p has_exc=%d vm_obj_type %d->%d",
+            armed, threw.empty() ? "none" : threw.c_str(), (void*)obj, has_exc, (int)orig_vm_type, (int)after_vm_type));
+    }
+
+    {
+        std::string threw{};
+        const bool armed = arm_pending();
+        const auto arr = no_throw(threw, [&] { return api->create_managed_array(int32_t, 1); });
+        const bool has_exc = ctx->has_exception();
+        clear_pending_if_set();
+        const bool ok = armed && threw.empty() && arr == nullptr && !has_exc;
+        S.record(TEST_PENDING_ARRAY, ok, fmt("armed=%d C++ exception thrown: %s arr=%p has_exc=%d", armed, threw.empty() ? "none" : threw.c_str(), (void*)arr, has_exc));
+    }
+
+    exception->release();
+}
+
 bool on_pre_gui_draw(void*, void*) {
     g_gui_draw_frame.sample();
     return true;
@@ -3713,6 +3893,7 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
         g_regression.record(PI_FRAME, c.read && c.reference_count >= 1 && c.vm_count >= 1, c.str());
     }
     regression_job_validation_tests();
+    regression_vm_alloc_tests();
 
     const auto f = param->functions;
     g_api.record("register callbacks", f->on_present(on_present) && f->on_lua_state_created(on_lua_state_created) &&
